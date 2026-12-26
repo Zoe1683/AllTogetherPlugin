@@ -5071,6 +5071,160 @@ fn wavetable_depth_style(depth: f32, current: bool) -> WavetableDepthStyle {
     }
 }
 
+/// Paints an encephalogram-style trace: a dark grid, a glowing waveform and a bright scanning
+/// playhead dragging a fading luminous trail along the curve. `sample_at` maps a phase in
+/// `0..=1` to the screen y coordinate of the curve.
+fn paint_encephalogram_trace(
+    clipped: &egui::Painter,
+    display: Rect,
+    zoom: f32,
+    accent: Color32,
+    phase: f32,
+    sample_at: impl Fn(f32) -> f32,
+) {
+    let grid_minor = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 18);
+    let grid_major = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38);
+    let cell = (display.height() / 8.0).clamp(5.0, 12.0);
+    let mut grid_x = display.min.x + cell;
+    let mut grid_column = 1usize;
+    while grid_x < display.max.x - 1.0 {
+        let color = if grid_column.is_multiple_of(4) {
+            grid_major
+        } else {
+            grid_minor
+        };
+        clipped.line_segment(
+            [
+                pos2(grid_x, display.min.y + 1.0),
+                pos2(grid_x, display.max.y - 1.0),
+            ],
+            Stroke::new(1.0f32, color),
+        );
+        grid_x += cell;
+        grid_column += 1;
+    }
+    let mut grid_y = display.min.y + cell;
+    let mut grid_row = 1usize;
+    while grid_y < display.max.y - 1.0 {
+        let color = if grid_row.is_multiple_of(4) {
+            grid_major
+        } else {
+            grid_minor
+        };
+        clipped.line_segment(
+            [
+                pos2(display.min.x + 1.0, grid_y),
+                pos2(display.max.x - 1.0, grid_y),
+            ],
+            Stroke::new(1.0f32, color),
+        );
+        grid_y += cell;
+        grid_row += 1;
+    }
+    let left = display.min.x + 3.0;
+    let right = display.max.x - 3.0;
+    let usable = (right - left).max(1.0);
+    let x_of = |sample_phase: f32| left + sample_phase.clamp(0.0, 1.0) * usable;
+    let segments = 128usize;
+    let mut points = Vec::with_capacity(segments + 1);
+    for index in 0..=segments {
+        let sample_phase = index as f32 / segments as f32;
+        points.push(pos2(x_of(sample_phase), sample_at(sample_phase)));
+    }
+    // Glowing trace: wide faint halo, mid glow then crisp core line.
+    clipped.add(Shape::line(
+        points.clone(),
+        Stroke::new(
+            (7.0 * zoom).clamp(4.0, 10.0),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
+        ),
+    ));
+    clipped.add(Shape::line(
+        points.clone(),
+        Stroke::new(
+            (3.6 * zoom).clamp(2.2, 5.5),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 62),
+        ),
+    ));
+    clipped.add(Shape::line(
+        points,
+        Stroke::new((1.5 * zoom).clamp(1.0, 2.4), accent),
+    ));
+    let phase = phase.clamp(0.0, 1.0);
+    // Luminous comet trail behind the playhead: bright near the dot, fading to transparent
+    // at the tail end.
+    let trail_start = (phase - 0.20).max(0.0);
+    let trail_segments = 32usize;
+    let mut trail = Vec::with_capacity(trail_segments + 1);
+    for index in 0..=trail_segments {
+        let t = index as f32 / trail_segments as f32;
+        let trail_phase = trail_start + (phase - trail_start) * t;
+        trail.push(pos2(x_of(trail_phase), sample_at(trail_phase)));
+    }
+    for (index, pair) in trail.windows(2).enumerate() {
+        let t = (index + 1) as f32 / trail_segments as f32;
+        let fade = t.powf(1.7);
+        let alpha = (fade * 86.0).round().clamp(0.0, 255.0) as u8;
+        let width = ((3.0 + 3.0 * t) * zoom).clamp(2.0, 8.0);
+        clipped.line_segment(
+            [pair[0], pair[1]],
+            Stroke::new(
+                width,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha),
+            ),
+        );
+    }
+    for (index, pair) in trail.windows(2).enumerate() {
+        let t = (index + 1) as f32 / trail_segments as f32;
+        let fade = t.powf(1.7);
+        let lift = fade * fade;
+        let r = accent.r() as f32 + (255.0 - accent.r() as f32) * lift * 0.8;
+        let g = accent.g() as f32 + (255.0 - accent.g() as f32) * lift * 0.8;
+        let b = accent.b() as f32 + (255.0 - accent.b() as f32) * lift * 0.8;
+        let alpha = (fade * 235.0).round().clamp(0.0, 255.0) as u8;
+        let width = ((1.0 + 2.0 * t) * zoom).clamp(1.0, 4.0);
+        clipped.line_segment(
+            [pair[0], pair[1]],
+            Stroke::new(
+                width,
+                Color32::from_rgba_unmultiplied(
+                    r.round() as u8,
+                    g.round() as u8,
+                    b.round() as u8,
+                    alpha,
+                ),
+            ),
+        );
+    }
+    let marker = pos2(x_of(phase), sample_at(phase));
+    // Soft layered halo around the scanning dot, with a white-hot core.
+    clipped.circle_filled(
+        marker,
+        (14.0 * zoom).max(7.0),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 16),
+    );
+    clipped.circle_filled(
+        marker,
+        (9.0 * zoom).max(5.0),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+    );
+    clipped.circle_filled(
+        marker,
+        (5.0 * zoom).max(3.0),
+        Color32::from_rgba_unmultiplied(240, 252, 255, 110),
+    );
+    clipped.circle_filled(
+        marker,
+        (3.0 * zoom).clamp(1.8, 4.2),
+        Color32::from_rgb(240, 252, 255),
+    );
+    clipped.circle_filled(
+        marker,
+        (1.7 * zoom).clamp(1.0, 2.4),
+        Color32::WHITE,
+    );
+}
+
 /// Draws the live visualisation inside a modulator module card (LFO waveform/position, ADSR
 /// curve/level, sidechain meter or filter frequency response). `display_canvas` is in canvas
 /// coordinates.
@@ -5097,7 +5251,7 @@ fn paint_module_display(
     let clipped = painter.with_clip_rect(display);
     let display_bg = if kind == ModuleKind::Wavetable {
         WAVETABLE_DISPLAY_BG
-    } else if kind == ModuleKind::Lfo {
+    } else if matches!(kind, ModuleKind::Lfo | ModuleKind::Oscillator) {
         LFO_DISPLAY_BG
     } else {
         CONTROL_BG
@@ -5110,7 +5264,10 @@ fn paint_module_display(
         StrokeKind::Inside,
     );
     let mid_y = display.center().y;
-    if kind != ModuleKind::Wavetable && kind != ModuleKind::Lfo {
+    if !matches!(
+        kind,
+        ModuleKind::Wavetable | ModuleKind::Lfo | ModuleKind::Oscillator
+    ) {
         clipped.line_segment(
             [pos2(display.min.x + 2.0, mid_y), pos2(display.max.x - 2.0, mid_y)],
             Stroke::new(1.0f32, GRID_MAJOR),
@@ -5119,49 +5276,6 @@ fn paint_module_display(
     let wave_stroke = Stroke::new((1.6 * zoom).clamp(1.0, 2.4), accent);
     match kind {
         ModuleKind::Lfo => {
-            // Encephalogram-style display: dark grid, glowing trace and a bright scanning
-            // playhead dragging a luminous gradient trail along the waveform.
-            let grid_minor =
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 18);
-            let grid_major =
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38);
-            let cell = (display.height() / 8.0).clamp(5.0, 12.0);
-            let mut grid_x = display.min.x + cell;
-            let mut grid_column = 1usize;
-            while grid_x < display.max.x - 1.0 {
-                let color = if grid_column.is_multiple_of(4) {
-                    grid_major
-                } else {
-                    grid_minor
-                };
-                clipped.line_segment(
-                    [
-                        pos2(grid_x, display.min.y + 1.0),
-                        pos2(grid_x, display.max.y - 1.0),
-                    ],
-                    Stroke::new(1.0f32, color),
-                );
-                grid_x += cell;
-                grid_column += 1;
-            }
-            let mut grid_y = display.min.y + cell;
-            let mut grid_row = 1usize;
-            while grid_y < display.max.y - 1.0 {
-                let color = if grid_row.is_multiple_of(4) {
-                    grid_major
-                } else {
-                    grid_minor
-                };
-                clipped.line_segment(
-                    [
-                        pos2(display.min.x + 1.0, grid_y),
-                        pos2(display.max.x - 1.0, grid_y),
-                    ],
-                    Stroke::new(1.0f32, color),
-                );
-                grid_y += cell;
-                grid_row += 1;
-            }
             let waveform = module_plain_value(kind, control, 1).round().max(0.0) as usize;
             let depth = control.parameter(6).clamp(0.0, 1.0);
             let polarity = module_plain_value(kind, control, 7)
@@ -5200,108 +5314,8 @@ fn paint_module_display(
                 let value = lfo_polarity_output(polarity, wave, depth);
                 mid_y - (value - 0.5) * 2.0 * amplitude
             };
-            let left = display.min.x + 3.0;
-            let right = display.max.x - 3.0;
-            let usable = (right - left).max(1.0);
-            let x_of = |phase: f32| left + phase.clamp(0.0, 1.0) * usable;
-            let segments = 128usize;
-            let mut points = Vec::with_capacity(segments + 1);
-            for index in 0..=segments {
-                let phase = index as f32 / segments as f32;
-                points.push(pos2(x_of(phase), sample_at(phase)));
-            }
-            // Glowing trace: wide faint halo, mid glow then crisp core line.
-            clipped.add(Shape::line(
-                points.clone(),
-                Stroke::new(
-                    (7.0 * zoom).clamp(4.0, 10.0),
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
-                ),
-            ));
-            clipped.add(Shape::line(
-                points.clone(),
-                Stroke::new(
-                    (3.6 * zoom).clamp(2.2, 5.5),
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 62),
-                ),
-            ));
-            clipped.add(Shape::line(
-                points,
-                Stroke::new((1.5 * zoom).clamp(1.0, 2.4), accent),
-            ));
             let phase = control.phase().clamp(0.0, 1.0);
-            // Luminous comet trail behind the playhead: bright near the dot, fading to
-            // transparent at the tail end.
-            let trail_start = (phase - 0.20).max(0.0);
-            let trail_segments = 32usize;
-            let mut trail = Vec::with_capacity(trail_segments + 1);
-            for index in 0..=trail_segments {
-                let t = index as f32 / trail_segments as f32;
-                let trail_phase = trail_start + (phase - trail_start) * t;
-                trail.push(pos2(x_of(trail_phase), sample_at(trail_phase)));
-            }
-            for (index, pair) in trail.windows(2).enumerate() {
-                let t = (index + 1) as f32 / trail_segments as f32;
-                let fade = t.powf(1.7);
-                let alpha = (fade * 86.0).round().clamp(0.0, 255.0) as u8;
-                let width = ((3.0 + 3.0 * t) * zoom).clamp(2.0, 8.0);
-                clipped.line_segment(
-                    [pair[0], pair[1]],
-                    Stroke::new(
-                        width,
-                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha),
-                    ),
-                );
-            }
-            for (index, pair) in trail.windows(2).enumerate() {
-                let t = (index + 1) as f32 / trail_segments as f32;
-                let fade = t.powf(1.7);
-                let lift = fade * fade;
-                let r = accent.r() as f32 + (255.0 - accent.r() as f32) * lift * 0.8;
-                let g = accent.g() as f32 + (255.0 - accent.g() as f32) * lift * 0.8;
-                let b = accent.b() as f32 + (255.0 - accent.b() as f32) * lift * 0.8;
-                let alpha = (fade * 235.0).round().clamp(0.0, 255.0) as u8;
-                let width = ((1.0 + 2.0 * t) * zoom).clamp(1.0, 4.0);
-                clipped.line_segment(
-                    [pair[0], pair[1]],
-                    Stroke::new(
-                        width,
-                        Color32::from_rgba_unmultiplied(
-                            r.round() as u8,
-                            g.round() as u8,
-                            b.round() as u8,
-                            alpha,
-                        ),
-                    ),
-                );
-            }
-            let marker = pos2(x_of(phase), sample_at(phase));
-            // Soft layered halo around the scanning dot, with a white-hot core.
-            clipped.circle_filled(
-                marker,
-                (14.0 * zoom).max(7.0),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 16),
-            );
-            clipped.circle_filled(
-                marker,
-                (9.0 * zoom).max(5.0),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
-            );
-            clipped.circle_filled(
-                marker,
-                (5.0 * zoom).max(3.0),
-                Color32::from_rgba_unmultiplied(240, 252, 255, 110),
-            );
-            clipped.circle_filled(
-                marker,
-                (3.0 * zoom).clamp(1.8, 4.2),
-                Color32::from_rgb(240, 252, 255),
-            );
-            clipped.circle_filled(
-                marker,
-                (1.7 * zoom).clamp(1.0, 2.4),
-                Color32::WHITE,
-            );
+            paint_encephalogram_trace(&clipped, display, zoom, accent, phase, sample_at);
         }
         ModuleKind::Filter => {
             // The frequency response follows the live modulated values (LFO, envelope,
@@ -5863,39 +5877,19 @@ fn paint_module_display(
             draw_frame(position, true);
         }
         ModuleKind::Oscillator => {
-            // One cycle of the selected waveform with a moving phase marker.
+            // Same encephalogram-style animation as the LFO, in the Oscillator green.
             let waveform = module_plain_value(ModuleKind::Oscillator, control, 1)
                 .round()
                 .clamp(0.0, 3.0) as usize;
-            let left = display.min.x + display.width() * 0.06;
-            let right = display.max.x - display.width() * 0.06;
             let mid = display.center().y;
             let amplitude = display.height() * 0.36;
-            let points = 80usize;
-            let mut line = Vec::with_capacity(points + 1);
-            for point in 0..=points {
-                let phase = point as f32 / points as f32;
-                let value = oscillator_ui_waveform(waveform, phase);
-                line.push(pos2(left + (right - left) * phase, mid - value * amplitude));
-            }
-            clipped.add(Shape::line(
-                line,
-                Stroke::new((1.7 * zoom).clamp(1.0, 2.6), accent),
-            ));
-            let marker_phase = oscillator_phase
+            let sample_at = |phase: f32| -> f32 {
+                mid - oscillator_ui_waveform(waveform, phase) * amplitude
+            };
+            let phase = oscillator_phase
                 .unwrap_or_else(|| control.phase())
                 .clamp(0.0, 1.0);
-            let marker_x = left + (right - left) * marker_phase;
-            let highlight = brighten_color(accent, 46);
-            clipped.line_segment(
-                [pos2(marker_x, display.min.y + 4.0), pos2(marker_x, display.max.y - 4.0)],
-                Stroke::new((1.4 * zoom).clamp(1.0, 2.0), highlight),
-            );
-            clipped.circle_filled(
-                pos2(marker_x, mid),
-                (2.6 * zoom).clamp(1.5, 3.6),
-                highlight,
-            );
+            paint_encephalogram_trace(&clipped, display, zoom, accent, phase, sample_at);
         }
         ModuleKind::Sampler | ModuleKind::Granular => {
             // Stereo waveform overview (min/max envelope) with a position playhead.
