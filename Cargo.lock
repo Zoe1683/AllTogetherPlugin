@@ -1490,14 +1490,14 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "host-cli"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "host-core",
 ]
 
 [[package]]
 name = "host-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "clack-extensions",
  "clack-host",
@@ -2598,7 +2598,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-scan"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "host-core",
  "serde",
@@ -3133,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "standalone-control"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3422,7 +3422,7 @@ dependencies = [
 
 [[package]]
 name = "together-plugin"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "assert_no_alloc",
  "base64",
@@ -3446,7 +3446,7 @@ dependencies = [
 
 [[package]]
 name = "together-standalone"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "embed-resource",
  "nih_plug",
@@ -4496,7 +4496,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "nih_plug_xtask",
