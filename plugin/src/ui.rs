@@ -77,6 +77,8 @@ const AFTERTOUCH_COLOR: Color32 = Color32::from_rgb(255, 159, 67);
 const WAVETABLE_COLOR: Color32 = Color32::from_rgb(226, 52, 98);
 /// Dark backdrop of the Wavetable 3D wireframe view.
 const WAVETABLE_DISPLAY_BG: Color32 = Color32::from_rgb(27, 27, 30);
+/// Dark encephalogram-style backdrop of the LFO display.
+const LFO_DISPLAY_BG: Color32 = Color32::from_rgb(10, 18, 16);
 /// Accent color of the Oscillator module card.
 const OSCILLATOR_COLOR: Color32 = Color32::from_rgb(46, 230, 107);
 /// Accent color of the Sampler module card.
@@ -5095,6 +5097,8 @@ fn paint_module_display(
     let clipped = painter.with_clip_rect(display);
     let display_bg = if kind == ModuleKind::Wavetable {
         WAVETABLE_DISPLAY_BG
+    } else if kind == ModuleKind::Lfo {
+        LFO_DISPLAY_BG
     } else {
         CONTROL_BG
     };
@@ -5106,7 +5110,7 @@ fn paint_module_display(
         StrokeKind::Inside,
     );
     let mid_y = display.center().y;
-    if kind != ModuleKind::Wavetable {
+    if kind != ModuleKind::Wavetable && kind != ModuleKind::Lfo {
         clipped.line_segment(
             [pos2(display.min.x + 2.0, mid_y), pos2(display.max.x - 2.0, mid_y)],
             Stroke::new(1.0f32, GRID_MAJOR),
@@ -5115,6 +5119,49 @@ fn paint_module_display(
     let wave_stroke = Stroke::new((1.6 * zoom).clamp(1.0, 2.4), accent);
     match kind {
         ModuleKind::Lfo => {
+            // Encephalogram-style display: dark grid, glowing trace and a bright scanning
+            // playhead dragging a luminous gradient trail along the waveform.
+            let grid_minor =
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 18);
+            let grid_major =
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38);
+            let cell = (display.height() / 8.0).clamp(5.0, 12.0);
+            let mut grid_x = display.min.x + cell;
+            let mut grid_column = 1usize;
+            while grid_x < display.max.x - 1.0 {
+                let color = if grid_column.is_multiple_of(4) {
+                    grid_major
+                } else {
+                    grid_minor
+                };
+                clipped.line_segment(
+                    [
+                        pos2(grid_x, display.min.y + 1.0),
+                        pos2(grid_x, display.max.y - 1.0),
+                    ],
+                    Stroke::new(1.0f32, color),
+                );
+                grid_x += cell;
+                grid_column += 1;
+            }
+            let mut grid_y = display.min.y + cell;
+            let mut grid_row = 1usize;
+            while grid_y < display.max.y - 1.0 {
+                let color = if grid_row.is_multiple_of(4) {
+                    grid_major
+                } else {
+                    grid_minor
+                };
+                clipped.line_segment(
+                    [
+                        pos2(display.min.x + 1.0, grid_y),
+                        pos2(display.max.x - 1.0, grid_y),
+                    ],
+                    Stroke::new(1.0f32, color),
+                );
+                grid_y += cell;
+                grid_row += 1;
+            }
             let waveform = module_plain_value(kind, control, 1).round().max(0.0) as usize;
             let depth = control.parameter(6).clamp(0.0, 1.0);
             let polarity = module_plain_value(kind, control, 7)
@@ -5157,99 +5204,102 @@ fn paint_module_display(
             let right = display.max.x - 3.0;
             let usable = (right - left).max(1.0);
             let x_of = |phase: f32| left + phase.clamp(0.0, 1.0) * usable;
-            for fraction in [0.25f32, 0.5, 0.75] {
-                let x = x_of(fraction);
-                clipped.line_segment(
-                    [
-                        pos2(x, display.min.y + 2.0),
-                        pos2(x, display.max.y - 2.0),
-                    ],
-                    Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(200, 200, 200, 24)),
-                );
-            }
-            let segments = 96usize;
+            let segments = 128usize;
             let mut points = Vec::with_capacity(segments + 1);
             for index in 0..=segments {
                 let phase = index as f32 / segments as f32;
                 points.push(pos2(x_of(phase), sample_at(phase)));
             }
-            // Subtle translucent fill between the wave and the centre line.
-            let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
-            for pair in points.windows(2) {
-                let a = pair[0];
-                let b = pair[1];
-                clipped.add(Shape::convex_polygon(
-                    vec![a, b, pos2(b.x, mid_y), pos2(a.x, mid_y)],
-                    fill,
-                    Stroke::NONE,
-                ));
-            }
+            // Glowing trace: wide faint halo, mid glow then crisp core line.
             clipped.add(Shape::line(
                 points.clone(),
                 Stroke::new(
-                    (4.5 * zoom).clamp(2.5, 6.0),
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42),
+                    (7.0 * zoom).clamp(4.0, 10.0),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
                 ),
             ));
-            clipped.add(Shape::line(points, wave_stroke));
+            clipped.add(Shape::line(
+                points.clone(),
+                Stroke::new(
+                    (3.6 * zoom).clamp(2.2, 5.5),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 62),
+                ),
+            ));
+            clipped.add(Shape::line(
+                points,
+                Stroke::new((1.5 * zoom).clamp(1.0, 2.4), accent),
+            ));
             let phase = control.phase().clamp(0.0, 1.0);
-            // Illuminated trail behind the moving playhead, plus a pulsing glow dot.
-            let trail_start = (phase - 0.18).max(0.0);
-            let mut trail = Vec::with_capacity(25);
-            for index in 0..=24 {
-                let t = index as f32 / 24.0;
+            // Luminous comet trail behind the playhead: bright near the dot, fading to
+            // transparent at the tail end.
+            let trail_start = (phase - 0.20).max(0.0);
+            let trail_segments = 32usize;
+            let mut trail = Vec::with_capacity(trail_segments + 1);
+            for index in 0..=trail_segments {
+                let t = index as f32 / trail_segments as f32;
                 let trail_phase = trail_start + (phase - trail_start) * t;
                 trail.push(pos2(x_of(trail_phase), sample_at(trail_phase)));
             }
-            if trail.len() >= 2 {
-                clipped.add(Shape::line(
-                    trail.clone(),
+            for (index, pair) in trail.windows(2).enumerate() {
+                let t = (index + 1) as f32 / trail_segments as f32;
+                let fade = t.powf(1.7);
+                let alpha = (fade * 86.0).round().clamp(0.0, 255.0) as u8;
+                let width = ((3.0 + 3.0 * t) * zoom).clamp(2.0, 8.0);
+                clipped.line_segment(
+                    [pair[0], pair[1]],
                     Stroke::new(
-                        (3.2 * zoom).clamp(2.0, 4.8),
-                        Color32::from_rgba_unmultiplied(240, 250, 255, 90),
+                        width,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha),
                     ),
-                ));
-                clipped.add(Shape::line(
-                    trail,
-                    Stroke::new(
-                        (1.4 * zoom).clamp(1.0, 2.2),
-                        Color32::from_rgb(235, 248, 255),
-                    ),
-                ));
+                );
             }
-            let marker_x = x_of(phase);
-            let marker_y = sample_at(phase);
-            clipped.line_segment(
-                [
-                    pos2(marker_x, display.min.y + 2.0),
-                    pos2(marker_x, display.max.y - 2.0),
-                ],
-                Stroke::new(
-                    (1.0 * zoom).clamp(1.0, 1.8),
-                    Color32::from_rgba_unmultiplied(224, 224, 224, 78),
-                ),
-            );
-            let triangle = (3.4 * zoom).clamp(2.2, 5.2);
-            clipped.add(Shape::convex_polygon(
-                vec![
-                    pos2(marker_x - triangle, display.min.y + 1.0),
-                    pos2(marker_x + triangle, display.min.y + 1.0),
-                    pos2(marker_x, display.min.y + 1.0 + triangle * 1.5),
-                ],
-                accent,
-                Stroke::NONE,
-            ));
-            let pulse = 0.5 + 0.5 * (std::f32::consts::TAU * phase * 2.0).sin();
-            let marker = pos2(marker_x, marker_y);
+            for (index, pair) in trail.windows(2).enumerate() {
+                let t = (index + 1) as f32 / trail_segments as f32;
+                let fade = t.powf(1.7);
+                let lift = fade * fade;
+                let r = accent.r() as f32 + (255.0 - accent.r() as f32) * lift * 0.8;
+                let g = accent.g() as f32 + (255.0 - accent.g() as f32) * lift * 0.8;
+                let b = accent.b() as f32 + (255.0 - accent.b() as f32) * lift * 0.8;
+                let alpha = (fade * 235.0).round().clamp(0.0, 255.0) as u8;
+                let width = ((1.0 + 2.0 * t) * zoom).clamp(1.0, 4.0);
+                clipped.line_segment(
+                    [pair[0], pair[1]],
+                    Stroke::new(
+                        width,
+                        Color32::from_rgba_unmultiplied(
+                            r.round() as u8,
+                            g.round() as u8,
+                            b.round() as u8,
+                            alpha,
+                        ),
+                    ),
+                );
+            }
+            let marker = pos2(x_of(phase), sample_at(phase));
+            // Soft layered halo around the scanning dot, with a white-hot core.
             clipped.circle_filled(
                 marker,
-                ((6.0 + 2.5 * pulse) * zoom).max(4.0),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58),
+                (14.0 * zoom).max(7.0),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 16),
             );
-            clipped.circle_filled(marker, (3.8 * zoom).clamp(2.5, 5.5), accent);
             clipped.circle_filled(
                 marker,
-                (1.8 * zoom).clamp(1.3, 2.6),
+                (9.0 * zoom).max(5.0),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+            );
+            clipped.circle_filled(
+                marker,
+                (5.0 * zoom).max(3.0),
+                Color32::from_rgba_unmultiplied(240, 252, 255, 110),
+            );
+            clipped.circle_filled(
+                marker,
+                (3.0 * zoom).clamp(1.8, 4.2),
+                Color32::from_rgb(240, 252, 255),
+            );
+            clipped.circle_filled(
+                marker,
+                (1.7 * zoom).clamp(1.0, 2.4),
                 Color32::WHITE,
             );
         }
