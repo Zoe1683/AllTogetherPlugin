@@ -23,7 +23,7 @@ pub const MODULE_SPLITTER_RULE_COUNT: usize = 4;
 /// Total MIDI output ports of the splitter: 4 rule outputs + 1 "reste" output.
 pub const MODULE_SPLITTER_OUTPUT_COUNT: usize = MODULE_SPLITTER_RULE_COUNT + 1;
 /// Maximum number of parameters on a built-in module (fixed on the stack in the audio path).
-pub const MODULE_MAX_PARAMETERS: usize = 24;
+pub const MODULE_MAX_PARAMETERS: usize = 64;
 /// Maximum number of programmable steps of the step-sequencer modulator.
 pub const MODULE_SEQUENCER_MAX_STEPS: usize = 64;
 /// Number of sample slots of the Sampler module (Round robin / Random).
@@ -122,13 +122,14 @@ pub enum ModuleKind {
     Arp,
     Wavetable,
     Oscillator,
+    FmSynth,
     Sampler,
     Granular,
 }
 
 impl ModuleKind {
     /// All built-in modules in browser display order.
-    pub const ALL: [ModuleKind; 15] = [
+    pub const ALL: [ModuleKind; 16] = [
         ModuleKind::Lfo,
         ModuleKind::Envelope,
         ModuleKind::StepSequencer,
@@ -142,6 +143,7 @@ impl ModuleKind {
         ModuleKind::Arp,
         ModuleKind::Wavetable,
         ModuleKind::Oscillator,
+        ModuleKind::FmSynth,
         ModuleKind::Sampler,
         ModuleKind::Granular,
     ];
@@ -162,6 +164,7 @@ impl ModuleKind {
             ModuleKind::Arp => "arp",
             ModuleKind::Wavetable => "wavetable",
             ModuleKind::Oscillator => "oscillator",
+            ModuleKind::FmSynth => "fm_synth",
             ModuleKind::Sampler => "sampler",
             ModuleKind::Granular => "granular",
         }
@@ -188,6 +191,7 @@ impl ModuleKind {
             ModuleKind::Arp => "Arpeggiator",
             ModuleKind::Wavetable => "Wavetable",
             ModuleKind::Oscillator => "Oscillator",
+            ModuleKind::FmSynth => "FM Synth",
             ModuleKind::Sampler => "Sampler",
             ModuleKind::Granular => "Granular",
         }
@@ -219,6 +223,7 @@ impl ModuleKind {
             (ModuleKind::Wavetable, _) => "Wavetable",
             (ModuleKind::Oscillator, Language::En) => "Oscillator",
             (ModuleKind::Oscillator, Language::Fr) => "Oscillateur",
+            (ModuleKind::FmSynth, _) => "FM Synth",
             (ModuleKind::Sampler, _) => "Sampler",
             (ModuleKind::Granular, _) => "Granular",
         }
@@ -284,6 +289,10 @@ impl ModuleKind {
                 "Monophonic wavetable-based oscillator (sine, triangle, saw, square) with glide, pitch bend and audio-rate FM/PM input",
                 "Oscillateur monophonique à table d'ondes (sinus, triangle, dent de scie, carré) avec glide, pitch bend et entrée FM/PM à taux audio",
             ),
+            ModuleKind::FmSynth => tr(
+                "Polyphonic 4-operator FM synthesizer (8 algorithms, feedback, per-operator ratio/fine/level and ADSR envelopes)",
+                "Synthétiseur FM polyphonique à 4 opérateurs (8 algorithmes, rétroaction, ratio/fine/niveau et enveloppes ADSR par opérateur)",
+            ),
             ModuleKind::Sampler => tr(
                 "Stereo sampler: up to 8 samples (single, round robin, random), play/loop zones, mono glide, one-shot or loop (forward, reverse, ping-pong), pitch, finetune, varispeed and Signalsmith Stretch timestretch",
                 "Sampler stéréo : jusqu'à 8 échantillons (unique, round robin, aléatoire), zones de lecture/boucle, glide mono, one-shot ou boucle (avant, inversé, ping-pong), pitch, finetune, varispeed et timestretch Signalsmith Stretch",
@@ -311,6 +320,7 @@ impl ModuleKind {
             | ModuleKind::Arp => "MIDI",
             ModuleKind::Wavetable
             | ModuleKind::Oscillator
+            | ModuleKind::FmSynth
             | ModuleKind::Sampler
             | ModuleKind::Granular => tr("Generator", "Générateur"),
         }
@@ -389,6 +399,12 @@ impl ModuleKind {
                 midi_inputs: 1,
                 midi_outputs: 0,
             },
+            ModuleKind::FmSynth => ModulePorts {
+                audio_inputs: NONE,
+                audio_outputs: STEREO,
+                midi_inputs: 1,
+                midi_outputs: 0,
+            },
             ModuleKind::Sampler => ModulePorts {
                 audio_inputs: STEREO,
                 audio_outputs: STEREO,
@@ -420,6 +436,7 @@ impl ModuleKind {
             ModuleKind::Arp => &ARP_PARAMS,
             ModuleKind::Wavetable => &WAVETABLE_PARAMS,
             ModuleKind::Oscillator => &OSCILLATOR_PARAMS,
+            ModuleKind::FmSynth => &FM_SYNTH_PARAMS,
             ModuleKind::Sampler => &SAMPLER_PARAMS,
             ModuleKind::Granular => &GRANULAR_PARAMS,
         }
@@ -2772,6 +2789,699 @@ const OSCILLATOR_PARAMS: [ModuleParamDescriptor; 20] = [
     },
 ];
 
+const FM_ALGORITHM_LABELS: EnumLabels = EnumLabels {
+    en: &["Alg 1", "Alg 2", "Alg 3", "Alg 4", "Alg 5", "Alg 6", "Alg 7", "Alg 8"],
+    fr: &["Alg 1", "Alg 2", "Alg 3", "Alg 4", "Alg 5", "Alg 6", "Alg 7", "Alg 8"],
+};
+
+const FM_EG_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &["Analog", "Digital"],
+    fr: &["Analogique", "Numérique"],
+};
+
+/// Number of operators of the FM Synth module.
+pub const FM_OPERATOR_COUNT: usize = 4;
+/// Number of selectable FM algorithms.
+pub const FM_ALGORITHM_COUNT: usize = 8;
+/// Maximum modulation index (radians) reached at 100 % operator level.
+const FM_MOD_INDEX_MAX: f32 = 4.0;
+/// Maximum feedback depth (radians) reached at 100 % feedback.
+const FM_FEEDBACK_MAX: f32 = 1.5;
+
+/// Global parameter ids of the FM Synth module.
+pub const FM_PARAM_ALGORITHM: ParamId = 1;
+pub const FM_PARAM_PITCH: ParamId = 2;
+pub const FM_PARAM_OCTAVE: ParamId = 3;
+pub const FM_PARAM_LEVEL: ParamId = 4;
+pub const FM_PARAM_PAN: ParamId = 5;
+pub const FM_PARAM_BEND: ParamId = 6;
+pub const FM_PARAM_FEEDBACK: ParamId = 7;
+pub const FM_PARAM_VELOCITY: ParamId = 8;
+pub const FM_PARAM_GAIN: ParamId = 9;
+pub const FM_PARAM_EG_MODE: ParamId = 10;
+/// First parameter id of operator 1; each operator owns `FM_OP_PARAM_STRIDE` consecutive ids.
+pub const FM_OP_PARAM_BASE: ParamId = 11;
+pub const FM_OP_PARAM_STRIDE: ParamId = 7;
+/// Offsets of the per-operator parameters relative to [`fm_operator_parameter_id`].
+pub const FM_OP_RATIO: usize = 0;
+pub const FM_OP_FINE: usize = 1;
+pub const FM_OP_LEVEL: usize = 2;
+pub const FM_OP_ATTACK: usize = 3;
+pub const FM_OP_DECAY: usize = 4;
+pub const FM_OP_SUSTAIN: usize = 5;
+pub const FM_OP_RELEASE: usize = 6;
+
+/// Parameter id of `offset` of `operator` (`0..4`).
+pub const fn fm_operator_parameter_id(operator: usize, offset: usize) -> ParamId {
+    FM_OP_PARAM_BASE + operator as ParamId * FM_OP_PARAM_STRIDE + offset as ParamId
+}
+
+/// Topology of one FM Synth algorithm. Operator indices are `0..=3` (OP1..OP4).
+#[derive(Debug, Clone, Copy)]
+pub struct FmAlgorithm {
+    /// `(modulator, target)` edges; modulators are evaluated before their targets.
+    pub edges: &'static [(u8, u8)],
+    /// Bitmask of carriers (their output is summed to the audio output).
+    pub carriers: u8,
+    /// Evaluation order of the four operators (modulators first).
+    pub order: [u8; FM_OPERATOR_COUNT],
+    /// Diagram depth from the carriers (`0` = carrier, higher = further upstream).
+    pub depth: [u8; FM_OPERATOR_COUNT],
+}
+
+/// The eight 4-operator FM algorithms offered by the FM Synth module.
+pub const FM_ALGORITHMS: [FmAlgorithm; FM_ALGORITHM_COUNT] = [
+    // 1: 4 -> 3 -> 2 -> 1 (one carrier, four-level stack).
+    FmAlgorithm {
+        edges: &[(3, 2), (2, 1), (1, 0)],
+        carriers: 0b0001,
+        order: [3, 2, 1, 0],
+        depth: [0, 1, 2, 3],
+    },
+    // 2: 4 -> 3 -> 2 -> 1 with a branch 3 -> 1.
+    FmAlgorithm {
+        edges: &[(3, 2), (2, 1), (1, 0), (2, 0)],
+        carriers: 0b0001,
+        order: [3, 2, 1, 0],
+        depth: [0, 1, 2, 3],
+    },
+    // 3: two parallel stacks 4 -> 3 and 2 -> 1 (two carriers).
+    FmAlgorithm {
+        edges: &[(3, 2), (1, 0)],
+        carriers: 0b0101,
+        order: [3, 1, 2, 0],
+        depth: [0, 1, 0, 1],
+    },
+    // 4: crossed twin stack: 4 modulates 3 and 1, 2 modulates 1.
+    FmAlgorithm {
+        edges: &[(3, 2), (3, 0), (1, 0)],
+        carriers: 0b0101,
+        order: [3, 1, 2, 0],
+        depth: [0, 1, 0, 1],
+    },
+    // 5: fan: 4, 3 and 2 all modulate carrier 1.
+    FmAlgorithm {
+        edges: &[(3, 0), (2, 0), (1, 0)],
+        carriers: 0b0001,
+        order: [3, 2, 1, 0],
+        depth: [0, 1, 1, 1],
+    },
+    // 6: stack 4 -> 3 -> 1 plus a pure sine carrier 2.
+    FmAlgorithm {
+        edges: &[(3, 2), (2, 0)],
+        carriers: 0b0011,
+        order: [3, 2, 1, 0],
+        depth: [0, 0, 1, 2],
+    },
+    // 7: shared modulator 4 -> 1 and 4 -> 2, plus 3 -> 2 (two carriers).
+    FmAlgorithm {
+        edges: &[(3, 0), (3, 1), (2, 1)],
+        carriers: 0b0011,
+        order: [3, 2, 1, 0],
+        depth: [0, 0, 1, 1],
+    },
+    // 8: carrier 1 is a pure sine; carrier 2 is modulated by 3 and 4.
+    FmAlgorithm {
+        edges: &[(3, 1), (2, 1)],
+        carriers: 0b0011,
+        order: [3, 2, 1, 0],
+        depth: [0, 0, 1, 1],
+    },
+];
+
+const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 38] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "algorithm",
+        title_en: "Algorithm",
+        title_fr: "Algorithme",
+        short_title_en: "Algo",
+        short_title_fr: "Algo",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 7,
+        min_plain: 0.0,
+        max_plain: 7.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_ALGORITHM_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "pitch",
+        title_en: "Pitch",
+        title_fr: "Hauteur",
+        short_title_en: "Pitch",
+        short_title_fr: "Hauteur",
+        units: "st",
+        default_normalized: 0.5,
+        step_count: 48,
+        min_plain: -24.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "octave",
+        title_en: "Octave",
+        title_fr: "Octave",
+        short_title_en: "Octave",
+        short_title_fr: "Octave",
+        units: "oct",
+        default_normalized: 0.5,
+        step_count: 8,
+        min_plain: -4.0,
+        max_plain: 4.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Octaves,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "level",
+        title_en: "Level",
+        title_fr: "Niveau",
+        short_title_en: "Level",
+        short_title_fr: "Niveau",
+        units: "%",
+        default_normalized: 0.75,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "pan",
+        title_en: "Pan",
+        title_fr: "Panoramique",
+        short_title_en: "Pan",
+        short_title_fr: "Pan",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -1.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Balance,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "pitch_bend_range",
+        title_en: "Pitch bend range",
+        title_fr: "Plage de pitch bend",
+        short_title_en: "Bend",
+        short_title_fr: "Bend",
+        units: "st",
+        default_normalized: 0.083_333_336,
+        step_count: 24,
+        min_plain: 0.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "feedback",
+        title_en: "Feedback",
+        title_fr: "Rétroaction",
+        short_title_en: "Feedback",
+        short_title_fr: "Feedback",
+        units: "%",
+        default_normalized: 0.15,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "velocity",
+        title_en: "Velocity sensitivity",
+        title_fr: "Sensibilité à la vélocité",
+        short_title_en: "Vel",
+        short_title_fr: "Vel",
+        units: "%",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 9,
+        key: "gain",
+        title_en: "Gain",
+        title_fr: "Gain",
+        short_title_en: "Gain",
+        short_title_fr: "Gain",
+        units: "dB",
+        default_normalized: 0.833_333_3,
+        step_count: 0,
+        min_plain: -60.0,
+        max_plain: 12.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decibels,
+    },
+    ModuleParamDescriptor {
+        id: 10,
+        key: "eg_mode",
+        title_en: "EG mode",
+        title_fr: "Mode enveloppe",
+        short_title_en: "EG mode",
+        short_title_fr: "Mode EG",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_EG_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 11,
+        key: "op1_ratio",
+        title_en: "OP1 ratio",
+        title_fr: "Ratio OP1",
+        short_title_en: "Ratio",
+        short_title_fr: "Ratio",
+        units: "",
+        default_normalized: 0.333_333_34,
+        step_count: 0,
+        min_plain: 0.25,
+        max_plain: 16.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Multiplier,
+    },
+    ModuleParamDescriptor {
+        id: 12,
+        key: "op1_fine",
+        title_en: "OP1 fine tune",
+        title_fr: "Accord fin OP1",
+        short_title_en: "Fine",
+        short_title_fr: "Fine",
+        units: "ct",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -100.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Cents,
+    },
+    ModuleParamDescriptor {
+        id: 13,
+        key: "op1_level",
+        title_en: "OP1 level",
+        title_fr: "Niveau OP1",
+        short_title_en: "Level",
+        short_title_fr: "Niveau",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 14,
+        key: "op1_attack",
+        title_en: "OP1 attack",
+        title_fr: "Attaque OP1",
+        short_title_en: "A",
+        short_title_fr: "A",
+        units: "s",
+        default_normalized: 0.174_742_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 15,
+        key: "op1_decay",
+        title_en: "OP1 decay",
+        title_fr: "Déclin OP1",
+        short_title_en: "D",
+        short_title_fr: "D",
+        units: "s",
+        default_normalized: 0.599_485,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 16,
+        key: "op1_sustain",
+        title_en: "OP1 sustain",
+        title_fr: "Maintien OP1",
+        short_title_en: "S",
+        short_title_fr: "S",
+        units: "%",
+        default_normalized: 0.7,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 17,
+        key: "op1_release",
+        title_en: "OP1 release",
+        title_fr: "Relâchement OP1",
+        short_title_en: "R",
+        short_title_fr: "R",
+        units: "s",
+        default_normalized: 0.575_257_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 18,
+        key: "op2_ratio",
+        title_en: "OP2 ratio",
+        title_fr: "Ratio OP2",
+        short_title_en: "Ratio",
+        short_title_fr: "Ratio",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.25,
+        max_plain: 16.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Multiplier,
+    },
+    ModuleParamDescriptor {
+        id: 19,
+        key: "op2_fine",
+        title_en: "OP2 fine tune",
+        title_fr: "Accord fin OP2",
+        short_title_en: "Fine",
+        short_title_fr: "Fine",
+        units: "ct",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -100.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Cents,
+    },
+    ModuleParamDescriptor {
+        id: 20,
+        key: "op2_level",
+        title_en: "OP2 level",
+        title_fr: "Niveau OP2",
+        short_title_en: "Level",
+        short_title_fr: "Niveau",
+        units: "%",
+        default_normalized: 0.45,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 21,
+        key: "op2_attack",
+        title_en: "OP2 attack",
+        title_fr: "Attaque OP2",
+        short_title_en: "A",
+        short_title_fr: "A",
+        units: "s",
+        default_normalized: 0.174_742_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 22,
+        key: "op2_decay",
+        title_en: "OP2 decay",
+        title_fr: "Déclin OP2",
+        short_title_en: "D",
+        short_title_fr: "D",
+        units: "s",
+        default_normalized: 0.599_485,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 23,
+        key: "op2_sustain",
+        title_en: "OP2 sustain",
+        title_fr: "Maintien OP2",
+        short_title_en: "S",
+        short_title_fr: "S",
+        units: "%",
+        default_normalized: 0.7,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 24,
+        key: "op2_release",
+        title_en: "OP2 release",
+        title_fr: "Relâchement OP2",
+        short_title_en: "R",
+        short_title_fr: "R",
+        units: "s",
+        default_normalized: 0.575_257_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 25,
+        key: "op3_ratio",
+        title_en: "OP3 ratio",
+        title_fr: "Ratio OP3",
+        short_title_en: "Ratio",
+        short_title_fr: "Ratio",
+        units: "",
+        default_normalized: 0.333_333_34,
+        step_count: 0,
+        min_plain: 0.25,
+        max_plain: 16.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Multiplier,
+    },
+    ModuleParamDescriptor {
+        id: 26,
+        key: "op3_fine",
+        title_en: "OP3 fine tune",
+        title_fr: "Accord fin OP3",
+        short_title_en: "Fine",
+        short_title_fr: "Fine",
+        units: "ct",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -100.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Cents,
+    },
+    ModuleParamDescriptor {
+        id: 27,
+        key: "op3_level",
+        title_en: "OP3 level",
+        title_fr: "Niveau OP3",
+        short_title_en: "Level",
+        short_title_fr: "Niveau",
+        units: "%",
+        default_normalized: 0.3,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 28,
+        key: "op3_attack",
+        title_en: "OP3 attack",
+        title_fr: "Attaque OP3",
+        short_title_en: "A",
+        short_title_fr: "A",
+        units: "s",
+        default_normalized: 0.174_742_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 29,
+        key: "op3_decay",
+        title_en: "OP3 decay",
+        title_fr: "Déclin OP3",
+        short_title_en: "D",
+        short_title_fr: "D",
+        units: "s",
+        default_normalized: 0.599_485,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 30,
+        key: "op3_sustain",
+        title_en: "OP3 sustain",
+        title_fr: "Maintien OP3",
+        short_title_en: "S",
+        short_title_fr: "S",
+        units: "%",
+        default_normalized: 0.7,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 31,
+        key: "op3_release",
+        title_en: "OP3 release",
+        title_fr: "Relâchement OP3",
+        short_title_en: "R",
+        short_title_fr: "R",
+        units: "s",
+        default_normalized: 0.575_257_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 32,
+        key: "op4_ratio",
+        title_en: "OP4 ratio",
+        title_fr: "Ratio OP4",
+        short_title_en: "Ratio",
+        short_title_fr: "Ratio",
+        units: "",
+        default_normalized: 0.59749375,
+        step_count: 0,
+        min_plain: 0.25,
+        max_plain: 16.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Multiplier,
+    },
+    ModuleParamDescriptor {
+        id: 33,
+        key: "op4_fine",
+        title_en: "OP4 fine tune",
+        title_fr: "Accord fin OP4",
+        short_title_en: "Fine",
+        short_title_fr: "Fine",
+        units: "ct",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -100.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Cents,
+    },
+    ModuleParamDescriptor {
+        id: 34,
+        key: "op4_level",
+        title_en: "OP4 level",
+        title_fr: "Niveau OP4",
+        short_title_en: "Level",
+        short_title_fr: "Niveau",
+        units: "%",
+        default_normalized: 0.2,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 35,
+        key: "op4_attack",
+        title_en: "OP4 attack",
+        title_fr: "Attaque OP4",
+        short_title_en: "A",
+        short_title_fr: "A",
+        units: "s",
+        default_normalized: 0.174_742_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 36,
+        key: "op4_decay",
+        title_en: "OP4 decay",
+        title_fr: "Déclin OP4",
+        short_title_en: "D",
+        short_title_fr: "D",
+        units: "s",
+        default_normalized: 0.599_485,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 37,
+        key: "op4_sustain",
+        title_en: "OP4 sustain",
+        title_fr: "Maintien OP4",
+        short_title_en: "S",
+        short_title_fr: "S",
+        units: "%",
+        default_normalized: 0.7,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 38,
+        key: "op4_release",
+        title_en: "OP4 release",
+        title_fr: "Relâchement OP4",
+        short_title_en: "R",
+        short_title_fr: "R",
+        units: "s",
+        default_normalized: 0.575_257_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+];
+
 const SAMPLER_PLAY_MODE_LABELS: EnumLabels = EnumLabels {
     en: &["One-shot", "Loop", "ADSR"],
     fr: &["One-shot", "Boucle", "ADSR"],
@@ -3722,7 +4432,10 @@ impl ModuleState {
         } else if self.kind != ModuleKind::Wavetable {
             self.wavetable.clear();
         }
-        if !matches!(self.kind, ModuleKind::Wavetable | ModuleKind::Oscillator) {
+        if !matches!(
+            self.kind,
+            ModuleKind::Wavetable | ModuleKind::Oscillator | ModuleKind::FmSynth
+        ) {
             self.theme_color = None;
         }
         if matches!(self.kind, ModuleKind::Sampler | ModuleKind::Granular) {
@@ -9022,6 +9735,456 @@ impl BuiltinModule for OscillatorModule {
 }
 
 // ---------------------------------------------------------------------------------------------
+// FM Synth (polyphonic 4-operator FM synthesizer)
+// ---------------------------------------------------------------------------------------------
+
+const FM_MAX_VOICES: usize = 16;
+
+/// Per-block operator configuration computed from the FM Synth parameters (no allocation or
+/// locks on the audio thread).
+#[derive(Clone, Copy)]
+struct FmOpRuntime {
+    /// Frequency multiplier relative to the played note (ratio * fine tune).
+    freq_ratio: f32,
+    /// Operator output / modulation depth (`0..=1`).
+    level: f32,
+    attack_inc: f32,
+    decay_inc: f32,
+    sustain: f32,
+    release_samples: f32,
+    attack_coeff: f32,
+    decay_coeff: f32,
+    release_coeff: f32,
+}
+
+#[derive(Clone, Copy)]
+struct FmSynthVoice {
+    active: bool,
+    key: u8,
+    channel: u8,
+    velocity: f32,
+    age: u64,
+    phases: [f32; FM_OPERATOR_COUNT],
+    stages: [WavetableAmpStage; FM_OPERATOR_COUNT],
+    envelopes: [f32; FM_OPERATOR_COUNT],
+    release_steps: [f32; FM_OPERATOR_COUNT],
+    /// Previous output of operator 4 used by its self-feedback loop.
+    feedback_state: f32,
+}
+
+impl FmSynthVoice {
+    const SILENT: Self = Self {
+        active: false,
+        key: 0,
+        channel: 0,
+        velocity: 0.0,
+        age: 0,
+        phases: [0.0; FM_OPERATOR_COUNT],
+        stages: [WavetableAmpStage::Release; FM_OPERATOR_COUNT],
+        envelopes: [0.0; FM_OPERATOR_COUNT],
+        release_steps: [0.0; FM_OPERATOR_COUNT],
+        feedback_state: 0.0,
+    };
+}
+
+struct FmSynthModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+    voices: [FmSynthVoice; FM_MAX_VOICES],
+    next_age: u64,
+    pitch_bend: [f32; 16],
+}
+
+impl FmSynthModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+            voices: [FmSynthVoice::SILENT; FM_MAX_VOICES],
+            next_age: 1,
+            pitch_bend: [0.0; 16],
+        }
+    }
+
+    fn start_note(
+        &mut self,
+        channel: u8,
+        key: u8,
+        velocity: f32,
+        runtime: &[FmOpRuntime; FM_OPERATOR_COUNT],
+    ) {
+        let velocity = if velocity.is_finite() {
+            velocity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if velocity <= 0.0 {
+            self.release_note(channel, key, runtime);
+            return;
+        }
+        let slot = self.voices.iter().position(|voice| !voice.active).unwrap_or_else(|| {
+            self.voices
+                .iter()
+                .enumerate()
+                .min_by(|(_, left), (_, right)| {
+                    left.age
+                        .cmp(&right.age)
+                        .then_with(|| left.velocity.total_cmp(&right.velocity))
+                })
+                .map(|(index, _)| index)
+                .unwrap_or(0)
+        });
+        self.voices[slot] = FmSynthVoice {
+            active: true,
+            key,
+            channel: channel & 0x0F,
+            velocity,
+            age: self.next_age,
+            phases: [0.0; FM_OPERATOR_COUNT],
+            stages: [WavetableAmpStage::Attack; FM_OPERATOR_COUNT],
+            envelopes: [0.0; FM_OPERATOR_COUNT],
+            release_steps: [0.0; FM_OPERATOR_COUNT],
+            feedback_state: 0.0,
+        };
+        self.next_age = self.next_age.wrapping_add(1);
+    }
+
+    fn release_note(
+        &mut self,
+        channel: u8,
+        key: u8,
+        runtime: &[FmOpRuntime; FM_OPERATOR_COUNT],
+    ) {
+        let channel = channel & 0x0F;
+        for voice in &mut self.voices {
+            if voice.active && voice.key == key && voice.channel == channel {
+                for op in 0..FM_OPERATOR_COUNT {
+                    if voice.stages[op] != WavetableAmpStage::Release {
+                        voice.stages[op] = WavetableAmpStage::Release;
+                        voice.release_steps[op] =
+                            voice.envelopes[op] / runtime[op].release_samples.max(1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_midi_event(
+        &mut self,
+        event: MidiEvent,
+        runtime: &[FmOpRuntime; FM_OPERATOR_COUNT],
+    ) {
+        match event {
+            MidiEvent::NoteOn {
+                channel,
+                key,
+                velocity,
+                ..
+            } => self.start_note(channel, key, velocity, runtime),
+            MidiEvent::NoteOff { channel, key, .. } => {
+                self.release_note(channel, key, runtime);
+            }
+            MidiEvent::PitchBend { channel, value, .. } => {
+                let slot = usize::from(channel & 0x0F);
+                let normalized = (f32::from(value.min(16_383)) - 8192.0) / 8192.0;
+                self.pitch_bend[slot] = normalized;
+            }
+            MidiEvent::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => self.all_notes_off(),
+            _ => {}
+        }
+    }
+}
+
+impl BuiltinModule for FmSynthModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::FmSynth
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.voices = [FmSynthVoice::SILENT; FM_MAX_VOICES];
+        self.next_age = 1;
+        self.pitch_bend = [0.0; 16];
+        self.control.set_phase(0.0);
+        self.control.set_display_rate(0.0);
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !context.sample_rate.is_finite()
+            || context.sample_rate <= 0.0
+            || context.parameters.len() < FM_SYNTH_PARAMS.len()
+        {
+            return false;
+        }
+        let sample_rate = context.sample_rate as f32;
+        let algorithm_index =
+            discrete(context.parameters, FM_PARAM_ALGORITHM, FM_ALGORITHM_COUNT);
+        let algorithm = &FM_ALGORITHMS[algorithm_index];
+        // Keep multi-carrier algorithms at a comparable loudness without clipping.
+        let carrier_scale = 1.0 / (algorithm.carriers.count_ones().max(1) as f32).sqrt();
+        let pitch = -24.0 + 48.0 * param(context.parameters, FM_PARAM_PITCH);
+        let octave = -4.0 + 8.0 * param(context.parameters, FM_PARAM_OCTAVE);
+        let level = param(context.parameters, FM_PARAM_LEVEL);
+        let pan = -1.0 + 2.0 * param(context.parameters, FM_PARAM_PAN);
+        let bend_range = param(context.parameters, FM_PARAM_BEND) * 24.0;
+        let feedback = param(context.parameters, FM_PARAM_FEEDBACK) * FM_FEEDBACK_MAX;
+        let velocity_amount = param(context.parameters, FM_PARAM_VELOCITY);
+        let gain_db = FM_SYNTH_PARAMS[FM_PARAM_GAIN as usize - 1]
+            .normalized_to_plain(param(context.parameters, FM_PARAM_GAIN)) as f32;
+        let digital = param(context.parameters, FM_PARAM_EG_MODE) >= 0.5;
+
+        let mut runtime = [FmOpRuntime {
+            freq_ratio: 1.0,
+            level: 0.0,
+            attack_inc: 1.0,
+            decay_inc: 0.0,
+            sustain: 0.0,
+            release_samples: 1.0,
+            attack_coeff: 0.0,
+            decay_coeff: 0.0,
+            release_coeff: 0.0,
+        }; FM_OPERATOR_COUNT];
+        for op in 0..FM_OPERATOR_COUNT {
+            let descriptor = |offset: usize| {
+                &FM_SYNTH_PARAMS
+                    [fm_operator_parameter_id(op, offset) as usize - 1]
+            };
+            let ratio = descriptor(FM_OP_RATIO).normalized_to_plain(param(
+                context.parameters,
+                fm_operator_parameter_id(op, FM_OP_RATIO),
+            )) as f32;
+            let fine = descriptor(FM_OP_FINE).normalized_to_plain(param(
+                context.parameters,
+                fm_operator_parameter_id(op, FM_OP_FINE),
+            )) as f32;
+            let op_level = param(
+                context.parameters,
+                fm_operator_parameter_id(op, FM_OP_LEVEL),
+            );
+            let attack_seconds = descriptor(FM_OP_ATTACK).normalized_to_plain(param(
+                context.parameters,
+                fm_operator_parameter_id(op, FM_OP_ATTACK),
+            )) as f32;
+            let decay_seconds = descriptor(FM_OP_DECAY).normalized_to_plain(param(
+                context.parameters,
+                fm_operator_parameter_id(op, FM_OP_DECAY),
+            )) as f32;
+            let sustain = param(
+                context.parameters,
+                fm_operator_parameter_id(op, FM_OP_SUSTAIN),
+            );
+            let release_seconds = descriptor(FM_OP_RELEASE).normalized_to_plain(param(
+                context.parameters,
+                fm_operator_parameter_id(op, FM_OP_RELEASE),
+            )) as f32;
+            let attack_samples = (attack_seconds.max(0.001) * sample_rate).max(1.0);
+            let decay_samples = (decay_seconds.max(0.001) * sample_rate).max(1.0);
+            let release_samples = (release_seconds.max(0.001) * sample_rate).max(1.0);
+            runtime[op] = FmOpRuntime {
+                freq_ratio: ratio * 2.0f32.powf(fine / 1200.0),
+                level: op_level,
+                attack_inc: 1.0 / attack_samples,
+                decay_inc: (1.0 - sustain).max(0.0) / decay_samples,
+                sustain,
+                release_samples,
+                attack_coeff: if digital {
+                    0.0
+                } else {
+                    1.0 - (-4.6 / attack_samples).exp()
+                },
+                decay_coeff: if digital {
+                    0.0
+                } else {
+                    1.0 - (-4.6 / decay_samples).exp()
+                },
+                release_coeff: if digital {
+                    0.0
+                } else {
+                    (-6.9 / release_samples).exp()
+                },
+            };
+        }
+        let gain = 10.0f32.powf(gain_db / 20.0);
+        let pan_angle = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+        let pan_left = pan_angle.cos();
+        let pan_right = pan_angle.sin();
+
+        let Some(output_bus) = context.outputs.first_mut() else {
+            return true;
+        };
+        let mut channel_iter = output_bus.channels.iter_mut();
+        let Some(left_slice) = channel_iter.next() else {
+            return true;
+        };
+        let right_slice = channel_iter.next();
+        let left_len = n.min(left_slice.len());
+        let left = &mut left_slice[..left_len];
+        let mut right = right_slice.map(|slice| {
+            let len = n.min(slice.len());
+            &mut slice[..len]
+        });
+
+        let events: &[MidiEvent] = context
+            .midi_in
+            .first()
+            .map(|buffer| buffer.as_slice())
+            .unwrap_or(&[]);
+        let mut event_index = 0usize;
+        for sample in 0..n {
+            while event_index < events.len() && events[event_index].offset() as usize <= sample {
+                let event = events[event_index];
+                self.apply_midi_event(event, &runtime);
+                event_index += 1;
+            }
+            let mut out_left = 0.0f32;
+            let mut out_right = 0.0f32;
+            for voice in &mut self.voices {
+                if !voice.active {
+                    continue;
+                }
+                for op in 0..FM_OPERATOR_COUNT {
+                    let rt = &runtime[op];
+                    let mut envelope = voice.envelopes[op];
+                    let mut stage = voice.stages[op];
+                    match stage {
+                        WavetableAmpStage::Attack => {
+                            if digital {
+                                envelope += rt.attack_inc;
+                                if envelope >= 1.0 {
+                                    envelope = 1.0;
+                                    stage = WavetableAmpStage::Decay;
+                                }
+                            } else {
+                                envelope += (1.0 - envelope) * rt.attack_coeff;
+                                if envelope >= 0.998 {
+                                    envelope = 1.0;
+                                    stage = WavetableAmpStage::Decay;
+                                }
+                            }
+                        }
+                        WavetableAmpStage::Decay => {
+                            if digital {
+                                envelope -= rt.decay_inc;
+                                if envelope <= rt.sustain {
+                                    envelope = rt.sustain;
+                                    stage = WavetableAmpStage::Sustain;
+                                }
+                            } else {
+                                envelope += (rt.sustain - envelope) * rt.decay_coeff;
+                                if (envelope - rt.sustain).abs() <= 0.002 {
+                                    envelope = rt.sustain;
+                                    stage = WavetableAmpStage::Sustain;
+                                }
+                            }
+                        }
+                        WavetableAmpStage::Sustain => {
+                            envelope = rt.sustain;
+                        }
+                        WavetableAmpStage::Release => {
+                            if digital {
+                                envelope -= voice.release_steps[op];
+                            } else {
+                                envelope *= rt.release_coeff;
+                            }
+                            if envelope <= 0.0005 {
+                                envelope = 0.0;
+                            }
+                        }
+                    }
+                    voice.envelopes[op] = envelope;
+                    voice.stages[op] = stage;
+                }
+                if voice
+                    .stages
+                    .iter()
+                    .all(|stage| *stage == WavetableAmpStage::Release)
+                    && voice.envelopes.iter().all(|envelope| *envelope <= 0.0005)
+                {
+                    voice.active = false;
+                    continue;
+                }
+                let base_semis = f32::from(voice.key) - 69.0
+                    + pitch
+                    + octave * 12.0
+                    + self.pitch_bend[usize::from(voice.channel & 0x0F)] * bend_range;
+                let base_freq = 440.0 * 2.0f32.powf(base_semis / 12.0);
+                let mut raw = [0.0f32; FM_OPERATOR_COUNT];
+                for &op in &algorithm.order {
+                    let op = op as usize;
+                    let mut phase_mod = 0.0f32;
+                    for &(from, to) in algorithm.edges {
+                        if to as usize == op {
+                            let from = from as usize;
+                            phase_mod += raw[from]
+                                * voice.envelopes[from]
+                                * runtime[from].level
+                                * FM_MOD_INDEX_MAX;
+                        }
+                    }
+                    if op == FM_OPERATOR_COUNT - 1 {
+                        phase_mod += feedback * voice.feedback_state;
+                    }
+                    raw[op] =
+                        (std::f32::consts::TAU * voice.phases[op] + phase_mod).sin();
+                    let phase_inc =
+                        (base_freq * runtime[op].freq_ratio / sample_rate).clamp(0.0, 0.49);
+                    voice.phases[op] = (voice.phases[op] + phase_inc).fract();
+                }
+                voice.feedback_state = raw[FM_OPERATOR_COUNT - 1]
+                    * voice.envelopes[FM_OPERATOR_COUNT - 1]
+                    * runtime[FM_OPERATOR_COUNT - 1].level;
+                let mut carrier = 0.0f32;
+                for op in 0..FM_OPERATOR_COUNT {
+                    if algorithm.carriers & (1u8 << op) != 0 {
+                        carrier += raw[op] * voice.envelopes[op] * runtime[op].level;
+                    }
+                }
+                let velocity_factor = 1.0 - velocity_amount
+                    + velocity_amount * voice.velocity.clamp(0.0, 1.0);
+                let amplitude = carrier * velocity_factor * level * gain * carrier_scale;
+                out_left += amplitude * pan_left;
+                out_right += amplitude * pan_right;
+            }
+            if let Some(slot) = left.get_mut(sample) {
+                *slot = module_sanitize(out_left);
+            }
+            if let Some(slot) = right
+                .as_deref_mut()
+                .and_then(|buffer| buffer.get_mut(sample))
+            {
+                *slot = module_sanitize(out_right);
+            }
+        }
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.voices.fill(FmSynthVoice::SILENT);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Sampler (one-shot/loop, forward/reverse/ping-pong, poly/mono free, Signalsmith Stretch)
 // ---------------------------------------------------------------------------------------------
 
@@ -10913,6 +12076,7 @@ pub fn create_builtin_module(
         ModuleKind::Arp => Box::new(ArpModule::new(control)),
         ModuleKind::Wavetable => Box::new(WavetableModule::new(control)),
         ModuleKind::Oscillator => Box::new(OscillatorModule::new(control)),
+        ModuleKind::FmSynth => Box::new(FmSynthModule::new(control)),
         ModuleKind::Sampler => Box::new(SamplerModule::new(control)),
         ModuleKind::Granular => Box::new(GranularModule::new(control)),
     }
@@ -13322,6 +14486,275 @@ mod tests {
         let state = state.sanitized();
         assert!(state.sample.is_empty());
         assert!(state.samples.iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn fm_synth_exposes_parameters_defaults_and_algorithm_topologies() {
+        let kind = ModuleKind::FmSynth;
+        assert_eq!(kind.id(), "fm_synth");
+        assert_eq!(ModuleKind::from_id("fm_synth"), Some(kind));
+        assert_eq!(kind.label_for(Language::En), "FM Synth");
+        assert_eq!(kind.label_for(Language::Fr), "FM Synth");
+        assert_eq!(kind.category_label(), tr("Generator", "Générateur"));
+        let ports = kind.ports();
+        assert!(ports.audio_inputs.is_empty());
+        assert_eq!(ports.audio_outputs, &[2]);
+        assert_eq!(ports.midi_inputs, 1);
+        assert_eq!(ports.midi_outputs, 0);
+        let params = kind.parameters();
+        assert_eq!(params.len(), 38);
+        assert!(params.len() <= MODULE_MAX_PARAMETERS);
+        let state = ModuleState::default_for(kind);
+        assert_eq!(state.params.len(), params.len());
+        assert_eq!(state.sanitized().params.len(), params.len());
+        let algorithm = module_parameter_descriptor(kind, FM_PARAM_ALGORITHM).expect("algorithm");
+        match algorithm.format {
+            ModuleParamFormat::Enum(labels) => {
+                assert_eq!(labels.labels(Language::En).len(), FM_ALGORITHM_COUNT);
+                assert_eq!(labels.labels(Language::Fr).len(), FM_ALGORITHM_COUNT);
+            }
+            other => panic!("expected enum format, got {other:?}"),
+        }
+        for (op, expected) in ["1.00x", "2.00x", "1.00x", "3.00x"].into_iter().enumerate() {
+            let descriptor =
+                module_parameter_descriptor(kind, fm_operator_parameter_id(op, FM_OP_RATIO))
+                    .expect("ratio");
+            assert_eq!(descriptor.display(descriptor.default_normalized), expected);
+        }
+        for (index, algorithm) in FM_ALGORITHMS.iter().enumerate() {
+            let mut seen = [false; FM_OPERATOR_COUNT];
+            for &op in &algorithm.order {
+                let op = op as usize;
+                assert!(op < FM_OPERATOR_COUNT, "algorithm {index}: bad operator");
+                assert!(!seen[op], "algorithm {index}: operator {op} evaluated twice");
+                seen[op] = true;
+            }
+            assert!(seen.iter().all(|seen| *seen));
+            assert_ne!(algorithm.carriers & 0b1111, 0, "algorithm {index}: no carrier");
+            for &(from, to) in algorithm.edges {
+                let from_index = algorithm
+                    .order
+                    .iter()
+                    .position(|&op| op == from)
+                    .expect("modulator in order");
+                let to_index = algorithm
+                    .order
+                    .iter()
+                    .position(|&op| op == to)
+                    .expect("target in order");
+                assert!(
+                    from_index < to_index,
+                    "algorithm {index}: modulator {from} evaluated after target {to}"
+                );
+                assert!(
+                    algorithm.depth[from as usize] > algorithm.depth[to as usize],
+                    "algorithm {index}: invalid diagram depth"
+                );
+            }
+        }
+        // Theme color is preserved for FM Synth and cleared for non-generator modules.
+        let mut state = ModuleState::default_for(kind);
+        state.theme_color = Some([255, 214, 64]);
+        let control = ModuleControl::new(&state);
+        assert_eq!(control.theme_color(), Some([255, 214, 64]));
+        assert_eq!(control.state().theme_color, Some([255, 214, 64]));
+        let mut other = ModuleState::default_for(ModuleKind::Lfo);
+        other.theme_color = Some([1, 2, 3]);
+        assert_eq!(other.sanitized().theme_color, None);
+    }
+
+    fn fm_note_on(offset: u32, key: u8, velocity: f32) -> MidiEvent {
+        MidiEvent::NoteOn {
+            offset,
+            channel: 0,
+            key,
+            velocity,
+            note_id: None,
+        }
+    }
+
+    fn fm_note_off(offset: u32, key: u8) -> MidiEvent {
+        MidiEvent::NoteOff {
+            offset,
+            channel: 0,
+            key,
+            velocity: 0.0,
+            note_id: None,
+        }
+    }
+
+    #[test]
+    fn fm_synth_generates_fm_harmonics_polyphony_and_release() {
+        let state = ModuleState::default_for(ModuleKind::FmSynth);
+        // Pure carrier 1: mute operators 2..4 and feedback, use algorithm 1 (only OP1 is a carrier).
+        let mut params = state.params.clone();
+        params[FM_PARAM_FEEDBACK as usize - 1] = 0.0;
+        params[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+        params[fm_operator_parameter_id(0, FM_OP_LEVEL) as usize - 1] = 1.0;
+        for op in 1..FM_OPERATOR_COUNT {
+            params[fm_operator_parameter_id(op, FM_OP_LEVEL) as usize - 1] = 0.0;
+        }
+        let note = [vec![fm_note_on(0, 69, 1.0)]];
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+        module.configure(48_000.0, 512).expect("configure");
+        let (left_pure, _) = stereo_block(&mut *module, &params, &note, 4096);
+        let pure_peak = peak_of(&left_pure);
+        assert!(pure_peak > 0.2, "pure carrier should be audible: {pure_peak}");
+        assert!(left_pure.iter().all(|sample| sample.is_finite()));
+        let pure_crossings = zero_crossings(&left_pure);
+        assert!(
+            (70..=82).contains(&pure_crossings),
+            "pure 440 Hz carrier zero crossings: {pure_crossings}"
+        );
+
+        // Pitch bend: full bend with a 12-semitone range shifts up one octave.
+        let mut bend_params = params.clone();
+        bend_params[FM_PARAM_BEND as usize - 1] = 12.0 / 24.0;
+        let bend_events = [vec![
+            fm_note_on(0, 69, 1.0),
+            MidiEvent::PitchBend {
+                offset: 0,
+                channel: 0,
+                value: 16_383,
+            },
+        ]];
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut bent = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+        bent.configure(48_000.0, 512).expect("configure");
+        let (bent_left, _) = stereo_block(&mut *bent, &bend_params, &bend_events, 4096);
+        let bend_ratio = zero_crossings(&bent_left) as f32 / pure_crossings.max(1) as f32;
+        assert!(
+            (bend_ratio - 2.0).abs() < 0.2,
+            "bent carrier zero-crossing ratio {bend_ratio}"
+        );
+
+        // Add operator 2 as a modulator of OP1 (algorithm 1: 4 -> 3 -> 2 -> 1).
+        let mut fm_params = params.clone();
+        fm_params[fm_operator_parameter_id(1, FM_OP_LEVEL) as usize - 1] = 0.8;
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+        module.configure(48_000.0, 512).expect("configure");
+        let (left_fm, _) = stereo_block(&mut *module, &fm_params, &note, 4096);
+        let fm_crossings = zero_crossings(&left_fm);
+        assert!(
+            fm_crossings > pure_crossings + 10,
+            "FM should add harmonics: {fm_crossings} vs {pure_crossings}"
+        );
+        assert!(peak_of(&left_fm) > 0.1 && left_fm.iter().all(|sample| sample.is_finite()));
+
+        // Polyphony: two notes produce more energy than one.
+        let single = [vec![fm_note_on(0, 60, 1.0)]];
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+        module.configure(48_000.0, 512).expect("configure");
+        let (single_left, _) = stereo_block(&mut *module, &fm_params, &single, 4096);
+        let single_energy: f32 = single_left.iter().map(|sample| sample * sample).sum();
+        let two = [vec![fm_note_on(0, 60, 1.0), fm_note_on(0, 64, 1.0)]];
+        let (two_left, _) = stereo_block(&mut *module, &fm_params, &two, 4096);
+        let two_energy: f32 = two_left.iter().map(|sample| sample * sample).sum();
+        assert!(
+            two_energy > single_energy * 1.2,
+            "two notes should sound together: {two_energy} vs {single_energy}"
+        );
+
+        // Note-off releases every voice (default release 200 ms).
+        let mut midi = [vec![fm_note_off(0, 60), fm_note_off(0, 64)]];
+        let mut last_peak = 0.0f32;
+        let mut last_block = Vec::new();
+        for _ in 0..6 {
+            let (block, _) = stereo_block(&mut *module, &fm_params, &midi, 4096);
+            last_peak = peak_of(&block);
+            last_block = block;
+            midi = [Vec::new()];
+        }
+        assert!(last_block.iter().all(|sample| sample.is_finite()));
+        assert!(
+            last_peak < 1e-4,
+            "voices must be silent after release: {last_peak}"
+        );
+        assert_eq!(
+            control.parameter(FM_PARAM_LEVEL),
+            control.state().parameter(FM_PARAM_LEVEL)
+        );
+    }
+
+    #[test]
+    fn fm_synth_feedback_and_operator_envelopes_shape_the_sound() {
+        let state = ModuleState::default_for(ModuleKind::FmSynth);
+        let note = [vec![fm_note_on(0, 69, 1.0)]];
+        // Algorithm 3: 4 -> 3 and 2 -> 1; OP3 and OP1 are carriers. Feedback on OP4 changes
+        // the waveform of carrier OP3 while staying bounded.
+        let mut params = state.params.clone();
+        params[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+        params[FM_PARAM_ALGORITHM as usize - 1] = 2.0 / 7.0;
+        params[fm_operator_parameter_id(2, FM_OP_LEVEL) as usize - 1] = 1.0;
+        params[fm_operator_parameter_id(3, FM_OP_LEVEL) as usize - 1] = 0.7;
+        params[FM_PARAM_FEEDBACK as usize - 1] = 0.0;
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut dry = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+        dry.configure(48_000.0, 512).expect("configure");
+        let (dry_left, _) = stereo_block(&mut *dry, &params, &note, 4096);
+        params[FM_PARAM_FEEDBACK as usize - 1] = 0.8;
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut wet = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+        wet.configure(48_000.0, 512).expect("configure");
+        let (wet_left, _) = stereo_block(&mut *wet, &params, &note, 4096);
+        assert_ne!(dry_left, wet_left, "feedback must change the operator waveform");
+        assert!(
+            peak_of(&wet_left) < 4.0 && wet_left.iter().all(|sample| sample.is_finite()),
+            "feedback must stay finite and bounded"
+        );
+
+        // Slow attack: every operator starts quiet and ramps up over 500 ms.
+        let mut params = state.params.clone();
+        params[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+        let slow_attack = FM_SYNTH_PARAMS[fm_operator_parameter_id(0, FM_OP_ATTACK) as usize - 1]
+            .plain_to_normalized(0.5);
+        for op in 0..FM_OPERATOR_COUNT {
+            params[fm_operator_parameter_id(op, FM_OP_ATTACK) as usize - 1] = slow_attack;
+        }
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+        module.configure(48_000.0, 512).expect("configure");
+        let (early, _) = stereo_block(&mut *module, &params, &note, 2400);
+        let (late, _) = stereo_block(&mut *module, &params, &[Vec::new()], 24_000);
+        assert!(
+            peak_of(&early) < 0.15,
+            "slow attack should start quiet: {}",
+            peak_of(&early)
+        );
+        assert!(
+            peak_of(&late) > 0.2,
+            "slow attack should reach full level: {}",
+            peak_of(&late)
+        );
+
+        // Short release silences the voice quickly; long release keeps it audible.
+        let render_after_release = |release_seconds: f64| -> f32 {
+            let mut params = state.params.clone();
+            params[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+            params[fm_operator_parameter_id(0, FM_OP_RELEASE) as usize - 1] =
+                FM_SYNTH_PARAMS[fm_operator_parameter_id(0, FM_OP_RELEASE) as usize - 1]
+                    .plain_to_normalized(release_seconds);
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+            module.configure(48_000.0, 512).expect("configure");
+            let _ = stereo_block(&mut *module, &params, &note, 2400);
+            let (released, _) = stereo_block(
+                &mut *module,
+                &params,
+                &[vec![fm_note_off(0, 69)]],
+                4800,
+            );
+            // Measure the tail of the block (100 ms after note-off), not its first sample.
+            let tail = &released[released.len().saturating_sub(1024)..];
+            peak_of(tail)
+        };
+        let short = render_after_release(0.01);
+        let long = render_after_release(1.0);
+        assert!(short < 1e-3, "short release should be silent: {short}");
+        assert!(long > 0.1, "long release should still sound: {long}");
     }
 
     #[test]

@@ -32,10 +32,13 @@ use host_core::macros::{
 #[cfg(test)]
 use host_core::macros::{AftertouchState, MidiCcState};
 use host_core::modules::{
-    aftertouch_source_id, aftertouch_source_is_poly, is_aftertouch_source_id, is_midi_cc_source_id,
-    is_modulator_source_id, lfo_polarity_output, midi_cc_source_controller, midi_cc_source_id,
-    module_parameter_descriptor, modulator_source_id, modulator_source_node, ModuleControl,
-    ModuleKind, ModuleParamDescriptor, ModuleParamFormat, LFO_POLARITY_COUNT, MIDI_CC_COUNT,
+    aftertouch_source_id, aftertouch_source_is_poly, fm_operator_parameter_id,
+    is_aftertouch_source_id, is_midi_cc_source_id, is_modulator_source_id, lfo_polarity_output,
+    midi_cc_source_controller, midi_cc_source_id, module_parameter_descriptor,
+    modulator_source_id, modulator_source_node, ModuleControl, ModuleKind, ModuleParamDescriptor,
+    ModuleParamFormat, FM_ALGORITHMS, FM_ALGORITHM_COUNT, FM_OPERATOR_COUNT, FM_OP_ATTACK,
+    FM_OP_DECAY, FM_OP_FINE, FM_OP_LEVEL, FM_OP_RATIO, FM_OP_RELEASE, FM_OP_SUSTAIN,
+    FM_PARAM_ALGORITHM, FM_PARAM_EG_MODE, LFO_POLARITY_COUNT, MIDI_CC_COUNT,
     MODULE_SEQUENCER_MAX_STEPS, MODULE_SPLITTER_RULE_COUNT,
 };
 use host_core::ParamId;
@@ -81,6 +84,8 @@ const WAVETABLE_DISPLAY_BG: Color32 = Color32::from_rgb(27, 27, 30);
 const LFO_DISPLAY_BG: Color32 = Color32::from_rgb(10, 18, 16);
 /// Accent color of the Oscillator module card.
 const OSCILLATOR_COLOR: Color32 = Color32::from_rgb(46, 230, 107);
+/// Accent color of the FM Synth module card (warm gold, distinct from the Sampler orange).
+const FM_SYNTH_COLOR: Color32 = Color32::from_rgb(255, 214, 64);
 /// Accent color of the Sampler module card.
 const SAMPLER_COLOR: Color32 = Color32::from_rgb(255, 159, 67);
 /// Accent color of the Granular module card.
@@ -1310,6 +1315,8 @@ struct CanvasState {
     module_collapsed: HashSet<NodeId>,
     /// Current visible 8-step page of each Step Sequencer node (UI-only state).
     sequencer_pages: HashMap<NodeId, usize>,
+    /// Operator selected in the editor of each FM Synth node (UI-only state, 0..4).
+    fm_operators: HashMap<NodeId, usize>,
     /// Screen-space anchoring of the macro strip so matrix modulation cables can start at the
     /// matching macro knob and be visible across the strip/canvas boundary.
     macro_strip_rect: Option<Rect>,
@@ -1408,6 +1415,7 @@ impl Default for CanvasState {
             hidden_outputs: HashSet::new(),
             module_collapsed: HashSet::new(),
             sequencer_pages: HashMap::new(),
+            fm_operators: HashMap::new(),
             macro_strip_rect: None,
             macro_knob_anchors: HashMap::new(),
             drag: Drag::None,
@@ -1896,6 +1904,7 @@ fn module_color(kind: ModuleKind) -> Color32 {
         | ModuleKind::Arp => HIGHLIGHT,
         ModuleKind::Wavetable => WAVETABLE_COLOR,
         ModuleKind::Oscillator => OSCILLATOR_COLOR,
+        ModuleKind::FmSynth => FM_SYNTH_COLOR,
         ModuleKind::Sampler => SAMPLER_COLOR,
         ModuleKind::Granular => GRANULAR_COLOR,
     }
@@ -2043,6 +2052,8 @@ struct ModuleControlLayout {
     wavetable_amp_values: Vec<(ParamId, Rect)>,
     /// Theme color swatches of the Wavetable module, taken from the macro color palette.
     wavetable_color_swatches: Vec<([u8; 3], Rect)>,
+    /// Operator selector tabs (OP1..OP4) of the FM Synth module.
+    fm_operator_tabs: Vec<(usize, Rect)>,
     /// "Load..." button of a Sampler / Granular module.
     sample_load: Option<Rect>,
     /// "Rec"/"Stop" recording button of a Sampler / Granular module.
@@ -2105,7 +2116,18 @@ fn arp_knob_value_rect(knob: Rect) -> Rect {
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout {
+    module_control_layout_for(kind, content, 0)
+}
+
+/// Layout of a module card; `fm_operator` selects the operator shown in the FM Synth editor
+/// (ignored by every other module kind).
+fn module_control_layout_for(
+    kind: ModuleKind,
+    content: Rect,
+    fm_operator: usize,
+) -> ModuleControlLayout {
     let x0 = content.min.x;
     let y0 = content.min.y;
     let w = content.width();
@@ -2133,6 +2155,7 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
         wavetable_amp_sliders: Vec::new(),
         wavetable_amp_values: Vec::new(),
         wavetable_color_swatches: Vec::new(),
+        fm_operator_tabs: Vec::new(),
         sample_load: None,
         sample_record: None,
     };
@@ -2682,6 +2705,96 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                 ));
             }
         }
+        ModuleKind::FmSynth => {
+            // Four-storey FM synthesizer layout: top row Pitch/Octave/Level/Pan, algorithm
+            // selector + routing diagram, global modulation row (Bend/Feedback/Vel/Gain),
+            // operator tabs and selected operator controls (Ratio/Fine/Level + ADSR stage) and
+            // theme color swatches.
+            let top_y = y0 + 40.0;
+            for (index, id) in [2u32, 3, 4, 5].into_iter().enumerate() {
+                let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
+                layout.knobs.push((id, knob(cx, top_y)));
+            }
+            layout.choices.push((
+                1,
+                Rect::from_min_max(pos2(x0, y0 + 96.0), pos2(x0 + w, y0 + 120.0)),
+            ));
+            layout.display = Some(Rect::from_min_max(
+                pos2(x0, y0 + 128.0),
+                pos2(x0 + w, y0 + 216.0),
+            ));
+            let global_y = y0 + 270.0;
+            for (index, id) in [6u32, 7, 8, 9].into_iter().enumerate() {
+                let cx = x0 + w * [0.13, 0.37, 0.63, 0.87][index];
+                layout.knobs.push((id, knob(cx, global_y)));
+            }
+            let tabs_top = y0 + 326.0;
+            let gap = 4.0;
+            let tab_w = (w - gap * 3.0).max(16.0) / 4.0;
+            for op in 0..FM_OPERATOR_COUNT {
+                let left = x0 + op as f32 * (tab_w + gap);
+                layout.fm_operator_tabs.push((
+                    op,
+                    Rect::from_min_max(
+                        pos2(left, tabs_top),
+                        pos2(left + tab_w, tabs_top + 24.0),
+                    ),
+                ));
+            }
+            let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
+            let op_y = y0 + 396.0;
+            for (index, offset) in [FM_OP_RATIO, FM_OP_FINE, FM_OP_LEVEL].into_iter().enumerate() {
+                let cx = x0 + w * [0.18, 0.5, 0.82][index];
+                layout
+                    .knobs
+                    .push((fm_operator_parameter_id(op, offset), knob(cx, op_y)));
+            }
+            let amp_top = y0 + 448.0;
+            layout.wavetable_amp_digital = Some(Rect::from_min_max(
+                pos2(x0 + w - 52.0, amp_top),
+                pos2(x0 + w - 28.0, amp_top + 20.0),
+            ));
+            layout.wavetable_amp_analog = Some(Rect::from_min_max(
+                pos2(x0 + w - 24.0, amp_top),
+                pos2(x0 + w, amp_top + 20.0),
+            ));
+            layout.wavetable_amp_graph = Some(Rect::from_min_max(
+                pos2(x0 + 2.0, amp_top + 28.0),
+                pos2(x0 + w * 0.64, amp_top + 88.0),
+            ));
+            let slider_top = amp_top + 100.0;
+            let slider_bottom = slider_top + 98.0;
+            let value_top = slider_bottom + 19.0;
+            for (index, offset) in [FM_OP_ATTACK, FM_OP_DECAY, FM_OP_SUSTAIN, FM_OP_RELEASE]
+                .into_iter()
+                .enumerate()
+            {
+                let id = fm_operator_parameter_id(op, offset);
+                let cx = x0 + w * ((index as f32 + 0.5) / 4.0);
+                layout.wavetable_amp_sliders.push((
+                    id,
+                    Rect::from_min_max(
+                        pos2(cx - 14.0, slider_top),
+                        pos2(cx + 14.0, slider_bottom),
+                    ),
+                ));
+                layout.wavetable_amp_values.push((
+                    id,
+                    Rect::from_min_max(
+                        pos2(cx - 27.5, value_top),
+                        pos2(cx + 27.5, value_top + 24.0),
+                    ),
+                ));
+            }
+            let swatch_y = amp_top + 266.0;
+            for (index, color) in MACRO_COLOR_PALETTE.iter().enumerate() {
+                let cx = x0 + w * ((index as f32 + 0.5) / MACRO_COLOR_PALETTE.len() as f32);
+                layout.wavetable_color_swatches.push((
+                    *color,
+                    Rect::from_center_size(pos2(cx, swatch_y), Vec2::splat(24.0)),
+                ));
+            }
+        }
         ModuleKind::Sampler => {
             // Load/record buttons, waveform display with markers, play/voice/direction/sample
             // mode/slot/glide dropdowns, tuning/zone/glide knobs and the timestretch switch.
@@ -3162,6 +3275,7 @@ fn module_parameter_uses_dropdown(kind: ModuleKind, id: ParamId) -> bool {
             | (ModuleKind::StepSequencer, 1 | 3)
             | (ModuleKind::Arp, 1..=5)
             | (ModuleKind::Oscillator, 1)
+            | (ModuleKind::FmSynth, 1)
             | (ModuleKind::Sampler, 1..=3)
             | (ModuleKind::Sampler, 16 | 18 | 19)
             | (ModuleKind::Granular, 17)
@@ -4162,6 +4276,7 @@ fn sync_canvas_state(canvas: &mut CanvasState, graph: &GraphInfo) {
     canvas.hidden_outputs.retain(|id| ids.contains(id));
     canvas.module_collapsed.retain(|id| ids.contains(id));
     canvas.sequencer_pages.retain(|id, _| ids.contains(id));
+    canvas.fm_operators.retain(|id, _| ids.contains(id));
     if let Some(node) = canvas.selected_node {
         if !ids.contains(&node) {
             canvas.selected_node = None;
@@ -4920,6 +5035,7 @@ fn paint_amplitude_stage(
     layout: &ModuleControlLayout,
     accent: Color32,
     mode_id: ParamId,
+    header: &str,
 ) {
     let x0 = content.min.x;
     let amp_header_font = FontId::proportional((10.5 * zoom).max(1.0));
@@ -4927,7 +5043,7 @@ fn paint_amplitude_stage(
         painter.text(
             to_screen(origin, view, pos2(x0, graph_canvas.min.y - 18.0)),
             Align2::LEFT_CENTER,
-            "Amplitude",
+            header,
             amp_header_font.clone(),
             accent,
         );
@@ -5151,6 +5267,7 @@ fn paint_wavetable_module_labels(
         layout,
         accent,
         16,
+        "Amplitude",
     );
 }
 
@@ -5218,6 +5335,234 @@ fn paint_oscillator_module_labels(
         layout,
         accent,
         20,
+        "Amplitude",
+    );
+}
+
+/// Draws an arrow (line + filled triangular head) used by the FM algorithm diagram.
+fn paint_fm_arrow(
+    painter: &egui::Painter,
+    from: Pos2,
+    to: Pos2,
+    color: Color32,
+    width: f32,
+    zoom: f32,
+) {
+    painter.line_segment([from, to], Stroke::new(width, color));
+    let delta = to - from;
+    if delta.length_sq() <= 0.001 {
+        return;
+    }
+    let dir = delta.normalized();
+    let normal = vec2(-dir.y, dir.x);
+    let size = (5.0 * zoom).clamp(3.0, 8.0);
+    let back = to - dir * size;
+    let left = back + normal * (size * 0.55);
+    let right = back - normal * (size * 0.55);
+    painter.add(Shape::convex_polygon(
+        vec![to, left, right],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Paints the routing diagram of the selected FM Synth algorithm: four operator boxes arranged
+/// by depth from the carriers, modulator arrows, carrier output arrows and the OP4 feedback
+/// marker.
+fn paint_fm_algorithm_diagram(
+    clipped: &egui::Painter,
+    display: Rect,
+    zoom: f32,
+    accent: Color32,
+    algorithm_index: usize,
+) {
+    let algorithm = &FM_ALGORITHMS[algorithm_index.min(FM_ALGORITHMS.len() - 1)];
+    let pad = (8.0 * zoom).max(3.0);
+    let out_zone = (28.0 * zoom).max(14.0);
+    let left = display.min.x + pad;
+    let right = display.max.x - pad - out_zone;
+    let top = display.min.y + pad + (6.0 * zoom);
+    let bottom = display.max.y - pad;
+    let max_depth = algorithm.depth.iter().copied().max().unwrap_or(0);
+    let columns = f32::from(max_depth) + 1.0;
+    let box_w = (42.0 * zoom).clamp(22.0, 60.0);
+    let box_h = (18.0 * zoom).clamp(11.0, 26.0);
+    let left_center = left + box_w * 0.5;
+    let right_center = (right - box_w * 0.5).max(left_center);
+    let column_center = |depth: u8| -> f32 {
+        if columns <= 1.0 {
+            right_center
+        } else {
+            right_center - (right_center - left_center) * (f32::from(depth) / (columns - 1.0))
+        }
+    };
+    let mut centers = [Pos2::ZERO; FM_OPERATOR_COUNT];
+    for depth in 0..=max_depth {
+        let mut ops = [0usize; FM_OPERATOR_COUNT];
+        let mut count = 0usize;
+        for (op, &op_depth) in algorithm.depth.iter().enumerate() {
+            if op_depth == depth {
+                ops[count] = op;
+                count += 1;
+            }
+        }
+        let denom = count.max(1) as f32;
+        for (row, &op) in ops.iter().take(count).enumerate() {
+            let cy = top + (bottom - top) * ((row as f32 + 0.5) / denom);
+            centers[op] = pos2(column_center(depth), cy);
+        }
+    }
+    let edge_color = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 175);
+    for &(from, to) in algorithm.edges {
+        let from = from as usize;
+        let to = to as usize;
+        let start = pos2(centers[from].x + box_w * 0.5, centers[from].y);
+        let end = pos2(centers[to].x - box_w * 0.5, centers[to].y);
+        if end.x > start.x + 1.0 {
+            paint_fm_arrow(
+                clipped,
+                start,
+                end,
+                edge_color,
+                (1.2 * zoom).clamp(0.8, 1.8),
+                zoom,
+            );
+        }
+    }
+    let out_x = display.max.x - pad * 0.6;
+    let carrier_color = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 210);
+    for (op, center) in centers.iter().enumerate() {
+        if algorithm.carriers & (1u8 << op) != 0 {
+            let start = pos2(center.x + box_w * 0.5, center.y);
+            paint_fm_arrow(
+                clipped,
+                start,
+                pos2(out_x, center.y),
+                carrier_color,
+                (1.3 * zoom).clamp(0.8, 1.9),
+                zoom,
+            );
+        }
+    }
+    for (op, center) in centers.iter().enumerate() {
+        let carrier = algorithm.carriers & (1u8 << op) != 0;
+        let rect = Rect::from_center_size(*center, vec2(box_w, box_h));
+        let radius = corner_radius(zoom, 3.0);
+        let fill = if carrier {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42)
+        } else {
+            Color32::from_rgb(24, 24, 27)
+        };
+        let border = if carrier {
+            accent
+        } else {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
+        };
+        clipped.rect_filled(rect, radius, fill);
+        clipped.rect_stroke(
+            rect,
+            radius,
+            Stroke::new((1.2 * zoom).clamp(0.8, 1.8), border),
+            StrokeKind::Inside,
+        );
+        if op == FM_OPERATOR_COUNT - 1 {
+            // Operator 4 owns the self-feedback loop: mark it with an inner border.
+            let inner = rect.shrink((2.2 * zoom).max(1.0));
+            clipped.rect_stroke(
+                inner,
+                radius,
+                Stroke::new(1.0f32, border),
+                StrokeKind::Inside,
+            );
+        }
+        let text_color = if carrier {
+            accent
+        } else {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 190)
+        };
+        clipped.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            format!("OP{}", op + 1),
+            FontId::proportional((8.5 * zoom).max(1.0)),
+            text_color,
+        );
+    }
+    clipped.text(
+        pos2(display.min.x + pad, display.min.y + (7.0 * zoom).max(3.0)),
+        Align2::LEFT_CENTER,
+        tr("FB: OP4", "FB : OP4"),
+        FontId::proportional((7.5 * zoom).max(1.0)),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170),
+    );
+}
+
+/// Paints the FM Synth section headers (Pitch / Octave / Level / Pan), separators, themed knob
+/// labels and the selected operator ADSR stage.
+#[allow(clippy::too_many_arguments)]
+fn paint_fm_synth_module_labels(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    content: Rect,
+    layout: &ModuleControlLayout,
+    fm_operator: usize,
+) {
+    let x0 = content.min.x;
+    let y0 = content.min.y;
+    let w = content.width();
+    let accent = module_theme_accent(control, FM_SYNTH_COLOR);
+    let header_font = FontId::proportional((9.0 * zoom).max(1.0));
+    let sections = [
+        (x0 + w * 0.255, y0 + 8.0, tr("PITCH", "HAUTEUR")),
+        (x0 + w * 0.64, y0 + 8.0, "LEVEL"),
+        (x0 + w * 0.85, y0 + 8.0, "PAN"),
+    ];
+    for (x, y, label) in sections {
+        painter.text(
+            to_screen(origin, view, pos2(x, y)),
+            Align2::CENTER_CENTER,
+            label,
+            header_font.clone(),
+            accent,
+        );
+    }
+    for offset in [88.0, 228.0, 320.0] {
+        let y = y0 + offset;
+        painter.line_segment(
+            [
+                to_screen(origin, view, pos2(x0 + 2.0, y)),
+                to_screen(origin, view, pos2(x0 + w - 2.0, y)),
+            ],
+            Stroke::new(1.0_f32, BORDER_DIM),
+        );
+    }
+    paint_themed_module_knob_labels(
+        painter,
+        origin,
+        view,
+        zoom,
+        ModuleKind::FmSynth,
+        control,
+        layout,
+        accent,
+        &[],
+    );
+    let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
+    let header = format!("OP {} EG", op + 1);
+    paint_amplitude_stage(
+        painter,
+        origin,
+        view,
+        zoom,
+        control,
+        content,
+        layout,
+        accent,
+        FM_PARAM_EG_MODE,
+        &header,
     );
 }
 
@@ -5430,7 +5775,7 @@ fn paint_module_display(
         return;
     }
     let clipped = painter.with_clip_rect(display);
-    let display_bg = if kind == ModuleKind::Wavetable {
+    let display_bg = if matches!(kind, ModuleKind::Wavetable | ModuleKind::FmSynth) {
         WAVETABLE_DISPLAY_BG
     } else if matches!(kind, ModuleKind::Lfo | ModuleKind::Oscillator) {
         LFO_DISPLAY_BG
@@ -5447,7 +5792,7 @@ fn paint_module_display(
     let mid_y = display.center().y;
     if !matches!(
         kind,
-        ModuleKind::Wavetable | ModuleKind::Lfo | ModuleKind::Oscillator
+        ModuleKind::Wavetable | ModuleKind::Lfo | ModuleKind::Oscillator | ModuleKind::FmSynth
     ) {
         clipped.line_segment(
             [pos2(display.min.x + 2.0, mid_y), pos2(display.max.x - 2.0, mid_y)],
@@ -6072,6 +6417,13 @@ fn paint_module_display(
                 .clamp(0.0, 1.0);
             paint_encephalogram_trace(&clipped, display, zoom, accent, phase, sample_at);
         }
+        ModuleKind::FmSynth => {
+            let algorithm = module_plain_value(ModuleKind::FmSynth, control, FM_PARAM_ALGORITHM)
+                .round()
+                .clamp(0.0, (FM_ALGORITHM_COUNT - 1) as f64)
+                as usize;
+            paint_fm_algorithm_diagram(&clipped, display, zoom, accent, algorithm);
+        }
         ModuleKind::Sampler | ModuleKind::Granular => {
             // Stereo waveform overview (min/max envelope) with a position playhead.
             let loaded = control.loaded_sample();
@@ -6459,6 +6811,7 @@ fn paint_node(
     sample_rate: f32,
     sequencer_page: usize,
     oscillator_phase: Option<f32>,
+    fm_operator: usize,
 ) {
     let rect = rect_to_screen(origin, view, layout.rect);
     if !rect.intersects(painter.clip_rect()) {
@@ -6904,8 +7257,11 @@ fn paint_node(
             let Some(control) = node.module.as_ref() else {
                 return;
             };
-            let module_layout = module_control_layout(kind, content_canvas);
-            let accent = if matches!(kind, ModuleKind::Wavetable | ModuleKind::Oscillator) {
+            let module_layout = module_control_layout_for(kind, content_canvas, fm_operator);
+            let accent = if matches!(
+                kind,
+                ModuleKind::Wavetable | ModuleKind::Oscillator | ModuleKind::FmSynth
+            ) {
                 module_theme_accent(control, module_color(kind))
             } else {
                 module_color(kind)
@@ -6965,6 +7321,17 @@ fn paint_node(
                     control,
                     content_canvas,
                     &module_layout,
+                );
+            } else if kind == ModuleKind::FmSynth {
+                paint_fm_synth_module_labels(
+                    &label_painter,
+                    origin,
+                    view,
+                    zoom,
+                    control,
+                    content_canvas,
+                    &module_layout,
+                    fm_operator,
                 );
             } else {
                 if kind == ModuleKind::StepSequencer {
@@ -11138,6 +11505,82 @@ fn draw_module_theme_swatches(
     }
 }
 
+/// Draws the OP1..OP4 selector tabs of an FM Synth card and returns the newly clicked operator,
+/// if any.
+#[allow(clippy::too_many_arguments)]
+fn draw_fm_operator_tabs(
+    ui: &mut Ui,
+    node: &NodeStatus,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    accent: Color32,
+    selected: usize,
+) -> Option<usize> {
+    let mut chosen = None;
+    for (op, rect_canvas) in &layout.fm_operator_tabs {
+        let screen = rect_to_screen(origin, view, *rect_canvas);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let response = ui.interact(
+            screen,
+            Id::new(("together_fm_operator_tab", node.id, *op)),
+            if pointer_over_overlay {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        let active = *op == selected;
+        let hovered = !pointer_over_overlay && response.hovered();
+        let fill = if active {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46)
+        } else if hovered {
+            CARD_HOVER
+        } else {
+            Color32::from_rgb(32, 32, 35)
+        };
+        let border = if active {
+            accent
+        } else if hovered {
+            TEXT_DIM
+        } else {
+            BORDER_DIM
+        };
+        let text_color = if active { accent } else { TEXT_COLOR };
+        let painter = ui.painter();
+        let radius = corner_radius(view.zoom, 3.0);
+        painter.rect_filled(screen, radius, fill);
+        painter.rect_stroke(
+            screen,
+            radius,
+            Stroke::new(1.0f32, border),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            screen.center(),
+            Align2::CENTER_CENTER,
+            format!("OP{}", op + 1),
+            FontId::proportional((10.5 * view.zoom).max(1.0)),
+            text_color,
+        );
+        let clicked = !pointer_over_overlay && response.clicked();
+        let _ = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tr_fmt!(
+                "Edit operator {}",
+                "Modifier l'opérateur {}",
+                op + 1
+            ));
+        if clicked && *op != selected {
+            chosen = Some(*op);
+        }
+    }
+    chosen
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_module_controls(
     ui: &mut Ui,
@@ -11154,12 +11597,41 @@ fn draw_module_controls(
     host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
 ) {
     let content = module_content_rect(node, node_rect);
-    let layout = module_control_layout(kind, content);
-    let accent = if matches!(kind, ModuleKind::Wavetable | ModuleKind::Oscillator) {
+    let fm_operator = if kind == ModuleKind::FmSynth {
+        state
+            .canvas
+            .fm_operators
+            .get(&node.id)
+            .copied()
+            .unwrap_or(0)
+            .min(FM_OPERATOR_COUNT - 1)
+    } else {
+        0
+    };
+    let mut layout = module_control_layout_for(kind, content, fm_operator);
+    let accent = if matches!(
+        kind,
+        ModuleKind::Wavetable | ModuleKind::Oscillator | ModuleKind::FmSynth
+    ) {
         module_theme_accent(control, module_color(kind))
     } else {
         module_color(kind)
     };
+    if kind == ModuleKind::FmSynth {
+        if let Some(chosen) = draw_fm_operator_tabs(
+            ui,
+            node,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            accent,
+            fm_operator,
+        ) {
+            state.canvas.fm_operators.insert(node.id, chosen);
+            layout = module_control_layout_for(kind, content, chosen);
+        }
+    }
 
     if matches!(kind, ModuleKind::Sampler | ModuleKind::Granular) {
         draw_sample_module_buttons(
@@ -11383,6 +11855,34 @@ fn draw_module_controls(
             node,
             ModuleKind::Oscillator,
             20,
+            accent,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+        draw_module_theme_swatches(
+            ui,
+            shared,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+        );
+    }
+    if kind == ModuleKind::FmSynth {
+        draw_amplitude_stage_controls(
+            ui,
+            graph,
+            shared,
+            node,
+            ModuleKind::FmSynth,
+            FM_PARAM_EG_MODE,
             accent,
             control,
             &layout,
@@ -13744,6 +14244,13 @@ fn draw_canvas_inner(
         } else {
             None
         };
+        let fm_operator = state
+            .canvas
+            .fm_operators
+            .get(&layout.id)
+            .copied()
+            .unwrap_or(0)
+            .min(FM_OPERATOR_COUNT - 1);
         paint_node(
             &painter,
             origin,
@@ -13760,6 +14267,7 @@ fn draw_canvas_inner(
             graph.sample_rate as f32,
             sequencer_page,
             oscillator_phase,
+            fm_operator,
         );
     }
 
@@ -31700,6 +32208,143 @@ mod tests {
             shortest_phase_delta(held - last_raw).abs() < 0.05,
             "stopped audio should settle the marker on the last reported phase"
         );
+    }
+
+    #[test]
+    fn fm_synth_card_renders_operator_tabs_algorithm_and_theme_swatches() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::FmSynth, Some((260.0, 20.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::FmSynth))
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::FmSynth))
+            .expect("fm synth node")
+            .clone();
+        let control = node.module.clone().expect("fm synth control");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        state.canvas.zoom = 0.70;
+        state.canvas.pan = Vec2::ZERO;
+        let frame = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
+            headless_canvas_frame_with_input(
+                &ctx,
+                state,
+                &shared,
+                &status,
+                events,
+                Some(time),
+                Modifiers::NONE,
+            )
+        };
+        let initial = frame(&mut state, Vec::new(), 0.0);
+        for label in [
+            "Alg 1",
+            "Pitch",
+            "Octave",
+            "Level",
+            "Pan",
+            "Bend",
+            "Feedback",
+            "Vel",
+            "Gain",
+            "OP1",
+            "OP2",
+            "OP3",
+            "OP4",
+            "Ratio",
+            "Fine",
+            "OP 1 EG",
+            "A",
+            "D",
+            "S",
+            "R",
+        ] {
+            assert!(
+                rendered_text_center(&initial, label).is_some(),
+                "FM Synth card must show {label}"
+            );
+        }
+        assert!(rendered_text_center(&initial, "1.00x").is_some());
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let graph = status.graph.as_ref().expect("graph");
+        let node_layout = build_layouts(&state.canvas, graph)
+            .into_iter()
+            .find(|layout| layout.id == node.id)
+            .expect("fm synth layout");
+        let content = module_content_rect(&node, node_layout.rect);
+        let layout = module_control_layout_for(ModuleKind::FmSynth, content, 0);
+        let click_at_pos = |state: &mut UiState, position: Pos2, time: f64| {
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            );
+        };
+        // Clicking the OP2 tab switches the operator editor to OP2 (ratio 2.00x by default).
+        let op2_tab = rect_to_screen(geometry.origin, geometry.view, layout.fm_operator_tabs[1].1);
+        click_at_pos(&mut state, op2_tab.center(), 0.10);
+        assert_eq!(state.canvas.fm_operators.get(&node.id).copied(), Some(1));
+        let mut switched = None;
+        for step in 0..10 {
+            let output = frame(&mut state, Vec::new(), 0.20 + step as f64 * 0.05);
+            if rendered_text_center(&output, "OP 2 EG").is_some()
+                && rendered_text_center(&output, "2.00x").is_some()
+            {
+                switched = Some(output);
+                break;
+            }
+        }
+        assert!(
+            switched.is_some(),
+            "the OP2 tab must display the second operator controls"
+        );
+        // Theme swatches recolor the whole FM Synth card and persist on the module state.
+        let target_color = MACRO_COLOR_PALETTE[2];
+        let swatch = rect_to_screen(
+            geometry.origin,
+            geometry.view,
+            layout.wavetable_color_swatches[2].1,
+        );
+        click_at_pos(&mut state, swatch.center(), 0.80);
+        assert_eq!(control.theme_color(), Some(target_color));
+        let recolored = frame(&mut state, Vec::new(), 1.0);
+        assert_eq!(
+            rendered_text_style(&recolored, "OP 2 EG")
+                .expect("OP 2 EG label after recoloring")
+                .0,
+            Color32::from_rgb(target_color[0], target_color[1], target_color[2]),
+            "the whole FM Synth module theme must follow the selected swatch"
+        );
+        slot.deactivate();
+        drop(slot);
     }
 
     #[test]

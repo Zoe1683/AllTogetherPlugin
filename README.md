@@ -516,7 +516,7 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     exposed to macros, LFO/envelope/step-sequencer/Audio Sidechain modulators, MIDI CC, aftertouch,
     Learn / Learn MIDI CC / Learn Aftertouch, the matrix and the DAW generic parameters; the
     selected wavetable key is saved with the patch;
-  - **automatic DAW MIDI fallback**: built-in modules with a MIDI input (Wavetable, ADSR Envelope,
+  - **automatic DAW MIDI fallback**: built-in modules with a MIDI input (Wavetable, FM Synth, ADSR Envelope,
     LFO retrigger, Arpeggiator, MIDI processors…) receive the DAW MIDI stream from the Input node
     when they have no explicit incoming MIDI cable, so a Wavetable or an ADSR assigned to its
     Level triggers immediately; explicit MIDI connections still override the fallback fully.
@@ -532,6 +532,14 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   anti-click attack/release, MIDI pitch bend, CC 120/123 panic. The audio input is an audio-rate
   modulator: in PM mode it offsets the wavetable read phase (up to ±2 cycles at full depth), in FM
   mode it scales the instantaneous frequency around the base pitch (up to ±4× at full depth).
+- **FM Synth** (Generator; stereo audio output, MIDI input): polyphonic 4-operator frequency-modulation synthesizer (up to 16 voices) with 8 routing algorithms, per-operator ratio/fine/level and ADSR envelopes, OP4 self-feedback and a gold-accented card:
+  - **top row**: `Pitch` (-24 to +24 semitones), `Octave` (-4 to +4), `Level` (0-100%) and `Pan` (L/C/R);
+  - **algorithm selector + routing diagram**: `Alg 1` ... `Alg 8` dropdown and a dark diagram showing the four operators (`OP1`..`OP4`) placed by depth from the carriers, modulator arrows, carrier output arrows and the `FB: OP4` feedback marker. The algorithms cover a four-level stack (4->3->2->1), stack with branch, twin stack, crossed twin stack, three-modulator fan, stack plus pure sine carrier, shared modulator and dual-modulator carriers;
+  - **global row**: `Bend` (pitch-bend range 0-24 semitones), `Feedback` (OP4 self-feedback 0-100%), `Vel` (velocity sensitivity 0-100%) and `Gain` (-60 to +12 dB);
+  - **operator editor**: `OP1`..`OP4` selector tabs (click to edit one operator), then `Ratio` (0.25x to 16x, logarithmic and continuous so integer and inharmonic ratios are both available), `Fine` (-100 to +100 cents) and `Level` (0-100%; output level for carriers, modulation index up to 4 rad for modulators), followed by the selected operator's `A`/`D`/`S`/`R` envelope graph, `D`/`A` (Digital/Analog) mode buttons and vertical sliders with editable value boxes;
+  - **theme color swatches**: the bottom row offers the 8 macro palette swatches, recoloring the whole FM Synth card (labels, knobs, diagram, graph, sliders, tabs) and saved with the patch (`theme_color`); clicking the selected swatch restores the default gold accent;
+  - **defaults**: Alg 1 (4->3->2->1), operator ratios 1.00x / 2.00x / 1.00x / 3.00x, operator levels 100% / 45% / 30% / 20%, Attack 5 ms, Decay 250 ms, Sustain 70%, Release 200 ms, Feedback 15%, Velocity 50%, Gain 0 dB, Level 75%, Pan C, Digital envelopes;
+  - **audio engine**: 16-voice polyphony (oldest/quietest voice stolen beyond), each voice runs four sine operators evaluated in topological order with per-operator ADSR envelopes (linear Digital or exponential Analog, Attack/Decay/Release 1 ms to 10 s, Sustain 0-100%), modulation index `level * 4 rad` (carrier sum scaled by `1/sqrt(carrier_count)`), OP4 feedback up to 1.5 rad, pitch bend, velocity sensitivity, global level and gain, constant-power pan, note-off / CC 120 / 123 all-notes-off handling, no allocation, lock, I/O or log on the audio thread; all 38 parameters are exposed to macros, modulators, MIDI CC, aftertouch, Learn, the matrix and the DAW generic parameters and saved with the patch.
 - **Sampler** (Generator; stereo audio input for recording, stereo output, MIDI input):
   - **8 sample slots**: the `Sample 1`…`Sample 8` dropdown selects the active slot; `Load...`
     and `Rec`/`Stop` target that slot, and the waveform/status display the selected slot. The
