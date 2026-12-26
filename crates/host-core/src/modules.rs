@@ -15407,6 +15407,50 @@ mod tests {
         assert_eq!(other.sanitized().theme_color, None);
     }
 
+    #[test]
+    fn fm_synth_preset_algorithms_are_distinct_and_alg1_differs_from_alg2() {
+        for (i, left_algorithm) in FM_ALGORITHMS.iter().enumerate() {
+            for (j, right_algorithm) in FM_ALGORITHMS.iter().enumerate().skip(i + 1) {
+                let mut left: Vec<(u8, u8)> = left_algorithm.edges.to_vec();
+                let mut right: Vec<(u8, u8)> = right_algorithm.edges.to_vec();
+                left.sort_unstable();
+                right.sort_unstable();
+                assert!(
+                    left != right || left_algorithm.carriers != right_algorithm.carriers,
+                    "preset algorithms {} and {} must have distinct topologies",
+                    i + 1,
+                    j + 1
+                );
+            }
+        }
+        assert!(
+            FM_ALGORITHMS[1].edges.contains(&(2, 0)),
+            "Alg 2 must keep its 3 -> 1 branch"
+        );
+        let state = ModuleState::default_for(ModuleKind::FmSynth);
+        let note = [vec![fm_note_on(0, 69, 1.0)]];
+        let render_alg = |index: usize| -> Vec<f32> {
+            let mut params = state.params.clone();
+            params[FM_PARAM_ALGORITHM as usize - 1] =
+                index as f32 / (FM_ALGORITHM_COUNT - 1) as f32;
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+            module.configure(48_000.0, 512).expect("configure");
+            stereo_block(&mut *module, &params, &note, 4096).0
+        };
+        let alg1 = render_alg(0);
+        let alg2 = render_alg(1);
+        let diff = alg1
+            .iter()
+            .zip(alg2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff > 1e-2,
+            "Alg 1 and Alg 2 must sound different (diff {diff})"
+        );
+    }
+
     fn fm_note_on(offset: u32, key: u8, velocity: f32) -> MidiEvent {
         MidiEvent::NoteOn {
             offset,

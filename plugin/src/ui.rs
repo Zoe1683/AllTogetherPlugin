@@ -5450,6 +5450,30 @@ fn paint_oscillator_module_labels(
 }
 
 /// Draws an arrow (line + filled triangular head) used by the FM algorithm diagram.
+fn paint_fm_arrow_head(
+    painter: &egui::Painter,
+    previous: Pos2,
+    tip: Pos2,
+    color: Color32,
+    zoom: f32,
+) {
+    let delta = tip - previous;
+    if delta.length_sq() <= 0.001 {
+        return;
+    }
+    let dir = delta.normalized();
+    let normal = vec2(-dir.y, dir.x);
+    let size = (5.0 * zoom).clamp(3.0, 8.0);
+    let back = tip - dir * size;
+    let left = back + normal * (size * 0.55);
+    let right = back - normal * (size * 0.55);
+    painter.add(Shape::convex_polygon(
+        vec![tip, left, right],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 fn paint_fm_arrow(
     painter: &egui::Painter,
     from: Pos2,
@@ -5459,21 +5483,43 @@ fn paint_fm_arrow(
     zoom: f32,
 ) {
     painter.line_segment([from, to], Stroke::new(width, color));
+    paint_fm_arrow_head(painter, from, to, color, zoom);
+}
+
+/// Curved arrow used for modulation edges that skip one or more operator columns, so the branch
+/// stays visible above the intermediate operator boxes instead of being hidden behind them.
+fn paint_fm_curved_arrow(
+    painter: &egui::Painter,
+    from: Pos2,
+    to: Pos2,
+    bulge: f32,
+    color: Color32,
+    width: f32,
+    zoom: f32,
+) {
     let delta = to - from;
     if delta.length_sq() <= 0.001 {
         return;
     }
-    let dir = delta.normalized();
-    let normal = vec2(-dir.y, dir.x);
-    let size = (5.0 * zoom).clamp(3.0, 8.0);
-    let back = to - dir * size;
-    let left = back + normal * (size * 0.55);
-    let right = back - normal * (size * 0.55);
-    painter.add(Shape::convex_polygon(
-        vec![to, left, right],
-        color,
-        Stroke::NONE,
-    ));
+    let mut normal = vec2(-delta.y, delta.x).normalized();
+    // Route the arc above the boxes (negative screen y).
+    if normal.y > 0.0 {
+        normal = -normal;
+    }
+    let mid = pos2((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+    let control = mid + normal * bulge * 2.0;
+    let segments = 20usize;
+    let mut points = Vec::with_capacity(segments + 1);
+    for index in 0..=segments {
+        let t = index as f32 / segments as f32;
+        let a = from + (control - from) * t;
+        let b = control + (to - control) * t;
+        points.push(a + (b - a) * t);
+    }
+    painter.add(Shape::line(points.clone(), Stroke::new(width, color)));
+    if points.len() >= 2 {
+        paint_fm_arrow_head(painter, points[points.len() - 2], to, color, zoom);
+    }
 }
 
 /// Paints the routing diagram of the selected FM Synth algorithm: four operator boxes arranged
@@ -5529,14 +5575,20 @@ fn paint_fm_algorithm_diagram(
         let start = pos2(centers[from].x + box_w * 0.5, centers[from].y);
         let end = pos2(centers[to].x - box_w * 0.5, centers[to].y);
         if end.x > start.x + 1.0 {
-            paint_fm_arrow(
-                clipped,
-                start,
-                end,
-                edge_color,
-                (1.2 * zoom).clamp(0.8, 1.8),
-                zoom,
-            );
+            let width = (1.2 * zoom).clamp(0.8, 1.8);
+            if algorithm.depth[from] > algorithm.depth[to] + 1 {
+                paint_fm_curved_arrow(
+                    clipped,
+                    start,
+                    end,
+                    box_h * 1.1,
+                    edge_color,
+                    width,
+                    zoom,
+                );
+            } else {
+                paint_fm_arrow(clipped, start, end, edge_color, width, zoom);
+            }
         }
     }
     let out_x = display.max.x - pad * 0.6;
