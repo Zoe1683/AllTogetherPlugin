@@ -5193,63 +5193,49 @@ fn paint_module_display(
             ));
             clipped.add(Shape::line(points, wave_stroke));
             let phase = control.phase().clamp(0.0, 1.0);
-            // Illuminated trail behind the moving playhead, plus a pulsing glow dot.
-            let trail_start = (phase - 0.18).max(0.0);
-            let mut trail = Vec::with_capacity(25);
-            for index in 0..=24 {
-                let t = index as f32 / 24.0;
-                let trail_phase = trail_start + (phase - trail_start) * t;
-                trail.push(pos2(x_of(trail_phase), sample_at(trail_phase)));
+            // Bouncing-ball playhead: a dot fixed at the horizontal centre moves vertically with
+            // the LFO value and drags a gradient trail behind it. The trail covers a fixed span
+            // of phase, so it naturally stretches when the dot moves fast and shrinks near the
+            // peaks/troughs of the wave, like a bouncing ball.
+            let center_x = display.center().x;
+            let ball_y = sample_at(phase);
+            let trail_phase_span = 0.22f32;
+            let trail_segments = 32usize;
+            let mut previous: Option<Pos2> = None;
+            for index in 0..=trail_segments {
+                let t = index as f32 / trail_segments as f32;
+                let past_phase = (phase - trail_phase_span * (1.0 - t)).rem_euclid(1.0);
+                let point = pos2(center_x, sample_at(past_phase));
+                if let Some(from) = previous {
+                    // Opacity ramps up smoothly towards the ball (invisible at the tail end).
+                    let fade = t.powf(1.6);
+                    let alpha = (fade * 215.0).round().clamp(0.0, 255.0) as u8;
+                    let lift = fade * fade;
+                    let r = accent.r() as f32 + (255.0 - accent.r() as f32) * lift * 0.55;
+                    let g = accent.g() as f32 + (255.0 - accent.g() as f32) * lift * 0.55;
+                    let b = accent.b() as f32 + (255.0 - accent.b() as f32) * lift * 0.55;
+                    let width = ((1.0 + 2.4 * t.powf(0.8)) * zoom).clamp(1.0, 4.2);
+                    let color = Color32::from_rgba_unmultiplied(
+                        r.round() as u8,
+                        g.round() as u8,
+                        b.round() as u8,
+                        alpha,
+                    );
+                    clipped.line_segment([from, point], Stroke::new(width, color));
+                }
+                previous = Some(point);
             }
-            if trail.len() >= 2 {
-                clipped.add(Shape::line(
-                    trail.clone(),
-                    Stroke::new(
-                        (3.2 * zoom).clamp(2.0, 4.8),
-                        Color32::from_rgba_unmultiplied(240, 250, 255, 90),
-                    ),
-                ));
-                clipped.add(Shape::line(
-                    trail,
-                    Stroke::new(
-                        (1.4 * zoom).clamp(1.0, 2.2),
-                        Color32::from_rgb(235, 248, 255),
-                    ),
-                ));
-            }
-            let marker_x = x_of(phase);
-            let marker_y = sample_at(phase);
-            clipped.line_segment(
-                [
-                    pos2(marker_x, display.min.y + 2.0),
-                    pos2(marker_x, display.max.y - 2.0),
-                ],
-                Stroke::new(
-                    (1.0 * zoom).clamp(1.0, 1.8),
-                    Color32::from_rgba_unmultiplied(224, 224, 224, 78),
-                ),
-            );
-            let triangle = (3.4 * zoom).clamp(2.2, 5.2);
-            clipped.add(Shape::convex_polygon(
-                vec![
-                    pos2(marker_x - triangle, display.min.y + 1.0),
-                    pos2(marker_x + triangle, display.min.y + 1.0),
-                    pos2(marker_x, display.min.y + 1.0 + triangle * 1.5),
-                ],
-                accent,
-                Stroke::NONE,
-            ));
             let pulse = 0.5 + 0.5 * (std::f32::consts::TAU * phase * 2.0).sin();
-            let marker = pos2(marker_x, marker_y);
+            let marker = pos2(center_x, ball_y);
             clipped.circle_filled(
                 marker,
-                ((6.0 + 2.5 * pulse) * zoom).max(4.0),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58),
+                ((6.5 + 2.5 * pulse) * zoom).max(4.2),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 60),
             );
-            clipped.circle_filled(marker, (3.8 * zoom).clamp(2.5, 5.5), accent);
+            clipped.circle_filled(marker, (4.0 * zoom).clamp(2.6, 5.8), accent);
             clipped.circle_filled(
                 marker,
-                (1.8 * zoom).clamp(1.3, 2.6),
+                (2.0 * zoom).clamp(1.4, 2.8),
                 Color32::WHITE,
             );
         }
