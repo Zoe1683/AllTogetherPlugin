@@ -2341,7 +2341,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::Arp => (584.0, 236.0),
         ModuleKind::Wavetable => (360.0, 900.0),
         ModuleKind::Oscillator => (360.0, 860.0),
-        ModuleKind::FmSynth => (360.0, 900.0),
+        ModuleKind::FmSynth => (360.0, 1120.0),
         ModuleKind::Sampler => (360.0, 640.0),
         ModuleKind::Granular => (360.0, 560.0),
     }

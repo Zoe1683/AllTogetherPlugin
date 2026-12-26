@@ -32,15 +32,17 @@ use host_core::macros::{
 #[cfg(test)]
 use host_core::macros::{AftertouchState, MidiCcState};
 use host_core::modules::{
-    aftertouch_source_id, aftertouch_source_is_poly, fm_operator_parameter_id,
-    fm_operator_waveform_id, is_aftertouch_source_id, is_midi_cc_source_id,
-    is_modulator_source_id, lfo_polarity_output, midi_cc_source_controller, midi_cc_source_id,
-    module_parameter_descriptor, modulator_source_id, modulator_source_node, ModuleControl,
-    ModuleKind, ModuleParamDescriptor, ModuleParamFormat, FM_ALGORITHMS, FM_ALGORITHM_COUNT,
-    FM_OPERATOR_COUNT, FM_OP_ATTACK, FM_OP_DECAY, FM_OP_FINE, FM_OP_LEVEL, FM_OP_RATIO,
-    FM_OP_RELEASE, FM_OP_SUSTAIN, FM_PARAM_ALGORITHM, FM_PARAM_EG_MODE,
-    LFO_POLARITY_COUNT, MIDI_CC_COUNT, MODULE_SEQUENCER_MAX_STEPS,
-    MODULE_SPLITTER_RULE_COUNT,
+    aftertouch_source_id, aftertouch_source_is_poly, fm_custom_order, fm_operator_edges_id,
+    fm_operator_enable_id, fm_operator_out_id, fm_operator_parameter_id,
+    fm_operator_waveform_id, fm_operator_waveform_sample, is_aftertouch_source_id,
+    is_midi_cc_source_id, is_modulator_source_id, lfo_polarity_output, midi_cc_source_controller,
+    midi_cc_source_id, module_parameter_descriptor, modulator_source_id, modulator_source_node,
+    ModuleControl, ModuleKind, ModuleParamDescriptor, ModuleParamFormat, FM_ALGORITHMS,
+    FM_ALGORITHM_COUNT, FM_CUSTOM_ALGORITHM_INDEX, FM_OPERATOR_COUNT, FM_OP_ATTACK, FM_OP_DECAY,
+    FM_OP_FINE, FM_OP_LEVEL, FM_OP_RATIO, FM_OP_RELEASE, FM_OP_SUSTAIN, FM_PARAM_ALGORITHM,
+    FM_PARAM_AMP_ATTACK, FM_PARAM_AMP_DECAY, FM_PARAM_AMP_EG_MODE, FM_PARAM_AMP_RELEASE,
+    FM_PARAM_AMP_SUSTAIN, FM_PARAM_EG_MODE, FM_PARAM_GAIN, FM_PARAM_VELOCITY, FM_WAVEFORM_COUNT,
+    LFO_POLARITY_COUNT, MIDI_CC_COUNT, MODULE_SEQUENCER_MAX_STEPS, MODULE_SPLITTER_RULE_COUNT,
 };
 use host_core::ParamId;
 use nih_plug::prelude::ParamSetter;
@@ -2055,10 +2057,52 @@ struct ModuleControlLayout {
     wavetable_color_swatches: Vec<([u8; 3], Rect)>,
     /// Operator selector tabs (OP1..OP4) of the FM Synth module.
     fm_operator_tabs: Vec<(usize, Rect)>,
+    /// FM Synth selected-operator waveform preview display.
+    fm_waveform_display: Option<Rect>,
+    /// FM Synth selected-operator envelope stage.
+    fm_op_amp_graph: Option<Rect>,
+    fm_op_amp_digital: Option<Rect>,
+    fm_op_amp_analog: Option<Rect>,
+    fm_op_amp_sliders: Vec<(ParamId, Rect)>,
+    fm_op_amp_values: Vec<(ParamId, Rect)>,
     /// "Load..." button of a Sampler / Granular module.
     sample_load: Option<Rect>,
     /// "Rec"/"Stop" recording button of a Sampler / Granular module.
     sample_record: Option<Rect>,
+}
+
+/// Borrowed rectangles of one amplitude/envelope stage (graph, D/A buttons, sliders and value
+/// boxes), shared by Wavetable, Oscillator and both FM Synth stages.
+struct AmplitudeStageView<'a> {
+    graph: Option<Rect>,
+    digital: Option<Rect>,
+    analog: Option<Rect>,
+    sliders: &'a [(ParamId, Rect)],
+    values: &'a [(ParamId, Rect)],
+}
+
+impl ModuleControlLayout {
+    /// The global amplitude/VCA stage stored in the historical `wavetable_amp_*` fields.
+    fn global_amp_stage(&self) -> AmplitudeStageView<'_> {
+        AmplitudeStageView {
+            graph: self.wavetable_amp_graph,
+            digital: self.wavetable_amp_digital,
+            analog: self.wavetable_amp_analog,
+            sliders: &self.wavetable_amp_sliders,
+            values: &self.wavetable_amp_values,
+        }
+    }
+
+    /// The selected FM Synth operator envelope stage.
+    fn fm_op_amp_stage(&self) -> AmplitudeStageView<'_> {
+        AmplitudeStageView {
+            graph: self.fm_op_amp_graph,
+            digital: self.fm_op_amp_digital,
+            analog: self.fm_op_amp_analog,
+            sliders: &self.fm_op_amp_sliders,
+            values: &self.fm_op_amp_values,
+        }
+    }
 }
 
 /// Number of 8-step pages needed for `step_count` (1..=64 steps -> 1..=8 pages).
@@ -2157,6 +2201,12 @@ fn module_control_layout_for(
         wavetable_amp_values: Vec::new(),
         wavetable_color_swatches: Vec::new(),
         fm_operator_tabs: Vec::new(),
+        fm_waveform_display: None,
+        fm_op_amp_graph: None,
+        fm_op_amp_digital: None,
+        fm_op_amp_analog: None,
+        fm_op_amp_sliders: Vec::new(),
+        fm_op_amp_values: Vec::new(),
         sample_load: None,
         sample_record: None,
     };
@@ -2707,10 +2757,10 @@ fn module_control_layout_for(
             }
         }
         ModuleKind::FmSynth => {
-            // Four-storey FM synthesizer layout: top row Pitch/Octave/Level/Pan, algorithm
-            // selector + routing diagram, global modulation row (Bend/Feedback/Vel/Gain),
-            // operator tabs, selected operator waveform selector and controls
-            // (Ratio/Fine/Level + ADSR stage) and theme color swatches.
+            // FM synthesizer layout: top row Pitch/Octave/Level/Pan, algorithm selector +
+            // routing diagram/custom matrix, Bend/Feedback row, operator tabs, Wave selector +
+            // Enable toggle, waveform preview, Ratio/Fine/Level, selected-operator EG stage,
+            // global Amplitude/VCA stage (ADSR + Vel + Gain) and theme color swatches.
             let top_y = y0 + 40.0;
             for (index, id) in [2u32, 3, 4, 5].into_iter().enumerate() {
                 let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
@@ -2724,9 +2774,9 @@ fn module_control_layout_for(
                 pos2(x0, y0 + 128.0),
                 pos2(x0 + w, y0 + 216.0),
             ));
-            let global_y = y0 + 270.0;
-            for (index, id) in [6u32, 7, 8, 9].into_iter().enumerate() {
-                let cx = x0 + w * [0.13, 0.37, 0.63, 0.87][index];
+            let global_y = y0 + 266.0;
+            for (index, id) in [6u32, 7].into_iter().enumerate() {
+                let cx = x0 + w * [0.3, 0.7][index];
                 layout.knobs.push((id, knob(cx, global_y)));
             }
             let tabs_top = y0 + 326.0;
@@ -2747,17 +2797,67 @@ fn module_control_layout_for(
                 fm_operator_waveform_id(op),
                 Rect::from_min_max(
                     pos2(x0 + 44.0, y0 + 358.0),
+                    pos2(x0 + w - 70.0, y0 + 382.0),
+                ),
+            ));
+            layout.toggles.push((
+                fm_operator_enable_id(op),
+                Rect::from_min_max(
+                    pos2(x0 + w - 66.0, y0 + 358.0),
                     pos2(x0 + w, y0 + 382.0),
                 ),
             ));
-            let op_y = y0 + 430.0;
+            layout.fm_waveform_display = Some(Rect::from_min_max(
+                pos2(x0, y0 + 390.0),
+                pos2(x0 + w, y0 + 446.0),
+            ));
+            let op_y = y0 + 488.0;
             for (index, offset) in [FM_OP_RATIO, FM_OP_FINE, FM_OP_LEVEL].into_iter().enumerate() {
                 let cx = x0 + w * [0.18, 0.5, 0.82][index];
                 layout
                     .knobs
                     .push((fm_operator_parameter_id(op, offset), knob(cx, op_y)));
             }
-            let amp_top = y0 + 482.0;
+            // Selected-operator envelope stage.
+            let op_amp_top = y0 + 544.0;
+            layout.fm_op_amp_digital = Some(Rect::from_min_max(
+                pos2(x0 + w - 52.0, op_amp_top),
+                pos2(x0 + w - 28.0, op_amp_top + 20.0),
+            ));
+            layout.fm_op_amp_analog = Some(Rect::from_min_max(
+                pos2(x0 + w - 24.0, op_amp_top),
+                pos2(x0 + w, op_amp_top + 20.0),
+            ));
+            layout.fm_op_amp_graph = Some(Rect::from_min_max(
+                pos2(x0 + 2.0, op_amp_top + 28.0),
+                pos2(x0 + w * 0.64, op_amp_top + 88.0),
+            ));
+            let op_slider_top = op_amp_top + 100.0;
+            let op_slider_bottom = op_slider_top + 72.0;
+            let op_value_top = op_slider_bottom + 19.0;
+            for (index, offset) in [FM_OP_ATTACK, FM_OP_DECAY, FM_OP_SUSTAIN, FM_OP_RELEASE]
+                .into_iter()
+                .enumerate()
+            {
+                let id = fm_operator_parameter_id(op, offset);
+                let cx = x0 + w * ((index as f32 + 0.5) / 4.0);
+                layout.fm_op_amp_sliders.push((
+                    id,
+                    Rect::from_min_max(
+                        pos2(cx - 14.0, op_slider_top),
+                        pos2(cx + 14.0, op_slider_bottom),
+                    ),
+                ));
+                layout.fm_op_amp_values.push((
+                    id,
+                    Rect::from_min_max(
+                        pos2(cx - 27.5, op_value_top),
+                        pos2(cx + 27.5, op_value_top + 24.0),
+                    ),
+                ));
+            }
+            // Global amplitude/VCA stage: ADSR + Vel + Gain.
+            let amp_top = y0 + 780.0;
             layout.wavetable_amp_digital = Some(Rect::from_min_max(
                 pos2(x0 + w - 52.0, amp_top),
                 pos2(x0 + w - 28.0, amp_top + 20.0),
@@ -2771,14 +2871,20 @@ fn module_control_layout_for(
                 pos2(x0 + w * 0.64, amp_top + 88.0),
             ));
             let slider_top = amp_top + 100.0;
-            let slider_bottom = slider_top + 98.0;
+            let slider_bottom = slider_top + 72.0;
             let value_top = slider_bottom + 19.0;
-            for (index, offset) in [FM_OP_ATTACK, FM_OP_DECAY, FM_OP_SUSTAIN, FM_OP_RELEASE]
-                .into_iter()
-                .enumerate()
+            for (index, id) in [
+                FM_PARAM_AMP_ATTACK,
+                FM_PARAM_AMP_DECAY,
+                FM_PARAM_AMP_SUSTAIN,
+                FM_PARAM_AMP_RELEASE,
+                FM_PARAM_VELOCITY,
+                FM_PARAM_GAIN,
+            ]
+            .into_iter()
+            .enumerate()
             {
-                let id = fm_operator_parameter_id(op, offset);
-                let cx = x0 + w * ((index as f32 + 0.5) / 4.0);
+                let cx = x0 + w * ((index as f32 + 0.5) / 6.0);
                 layout.wavetable_amp_sliders.push((
                     id,
                     Rect::from_min_max(
@@ -2794,7 +2900,7 @@ fn module_control_layout_for(
                     ),
                 ));
             }
-            let swatch_y = amp_top + 266.0;
+            let swatch_y = y0 + 1020.0;
             for (index, color) in MACRO_COLOR_PALETTE.iter().enumerate() {
                 let cx = x0 + w * ((index as f32 + 0.5) / MACRO_COLOR_PALETTE.len() as f32);
                 layout.wavetable_color_swatches.push((
@@ -3267,6 +3373,7 @@ fn module_toggle_label(kind: ModuleKind, id: ParamId) -> &'static str {
         (ModuleKind::Utility, 11) => tr("Audition", "Écouter"),
         (ModuleKind::Utility, 12) => "DC",
         (ModuleKind::Sampler, 7) => "Timestretch",
+        (ModuleKind::FmSynth, 56..=59) => tr("Enable", "Actif"),
         (ModuleKind::Granular, 5) => "Phase align",
         (ModuleKind::Granular, 9) => "Warm start",
         _ => tr("Enable", "Activer"),
@@ -5040,14 +5147,14 @@ fn paint_amplitude_stage(
     zoom: f32,
     control: &ModuleControl,
     content: Rect,
-    layout: &ModuleControlLayout,
+    stage: &AmplitudeStageView<'_>,
     accent: Color32,
     mode_id: ParamId,
     header: &str,
 ) {
     let x0 = content.min.x;
     let amp_header_font = FontId::proportional((10.5 * zoom).max(1.0));
-    if let Some(graph_canvas) = layout.wavetable_amp_graph {
+    if let Some(graph_canvas) = stage.graph {
         painter.text(
             to_screen(origin, view, pos2(x0, graph_canvas.min.y - 18.0)),
             Align2::LEFT_CENTER,
@@ -5056,12 +5163,7 @@ fn paint_amplitude_stage(
             accent,
         );
     }
-    let slider_rect = |index: usize| {
-        layout
-            .wavetable_amp_sliders
-            .get(index)
-            .map(|(_, rect)| *rect)
-    };
+    let slider_rect = |index: usize| stage.sliders.get(index).map(|(_, rect)| *rect);
     if let (Some(vel), Some(gain)) = (slider_rect(4), slider_rect(5)) {
         painter.text(
             to_screen(
@@ -5075,7 +5177,7 @@ fn paint_amplitude_stage(
             accent,
         );
     }
-    if let Some(graph_canvas) = layout.wavetable_amp_graph {
+    if let Some(graph_canvas) = stage.graph {
         let graph = rect_to_screen(origin, view, graph_canvas);
         let graph_bg = Color32::from_rgb(34, 34, 37);
         let radius = corner_radius(zoom, 2.0);
@@ -5097,8 +5199,8 @@ fn paint_amplitude_stage(
         // Normalized A/D/R values give log-compressed time widths; sustain has a fixed hold
         // segment so all stages remain readable.
         let param_at = |index: usize| -> f32 {
-            layout
-                .wavetable_amp_sliders
+            stage
+                .sliders
                 .get(index)
                 .map(|(id, _)| control.parameter(*id).clamp(0.0, 1.0))
                 .unwrap_or(0.0)
@@ -5193,7 +5295,7 @@ fn paint_amplitude_stage(
         ));
     }
     let labels = ["A", "D", "S", "R", "Vel", "Gain"];
-    for (index, (_, rect_canvas)) in layout.wavetable_amp_sliders.iter().enumerate() {
+    for (index, (_, rect_canvas)) in stage.sliders.iter().enumerate() {
         let Some(label) = labels.get(index) else {
             continue;
         };
@@ -5272,7 +5374,7 @@ fn paint_wavetable_module_labels(
         zoom,
         control,
         content,
-        layout,
+        &layout.global_amp_stage(),
         accent,
         16,
         "Amplitude",
@@ -5340,7 +5442,7 @@ fn paint_oscillator_module_labels(
         zoom,
         control,
         content,
-        layout,
+        &layout.global_amp_stage(),
         accent,
         20,
         "Amplitude",
@@ -5505,8 +5607,97 @@ fn paint_fm_algorithm_diagram(
     );
 }
 
+/// Paints the waveform preview of the selected FM Synth operator below its Wave dropdown.
+#[allow(clippy::too_many_arguments)]
+fn paint_fm_waveform_display(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    fm_operator: usize,
+    rect_canvas: Rect,
+    accent: Color32,
+) {
+    let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
+    let rect = rect_to_screen(origin, view, rect_canvas);
+    if rect.width() <= 4.0 || rect.height() <= 4.0 {
+        return;
+    }
+    let radius = corner_radius(zoom, 3.0);
+    painter.rect_filled(rect, radius, WAVETABLE_DISPLAY_BG);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0f32, BORDER_DIM),
+        StrokeKind::Inside,
+    );
+    let clipped = painter.with_clip_rect(rect);
+    let enabled = control.parameter(fm_operator_enable_id(op)) >= 0.5;
+    let waveform = module_plain_value(
+        ModuleKind::FmSynth,
+        control,
+        fm_operator_waveform_id(op),
+    )
+    .round()
+    .clamp(0.0, (FM_WAVEFORM_COUNT - 1) as f64) as usize;
+    let left = rect.min.x + 4.0;
+    let right = rect.max.x - 4.0;
+    let mid = rect.center().y;
+    let amplitude = rect.height() * 0.38;
+    for fraction in [0.25f32, 0.5, 0.75] {
+        let x = left + (right - left) * fraction;
+        clipped.line_segment(
+            [pos2(x, rect.min.y + 2.0), pos2(x, rect.max.y - 2.0)],
+            Stroke::new(
+                1.0f32,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 22),
+            ),
+        );
+    }
+    clipped.line_segment(
+        [pos2(left, mid), pos2(right, mid)],
+        Stroke::new(
+            1.0f32,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40),
+        ),
+    );
+    let alpha = if enabled { 240 } else { 90 };
+    let segments = 160usize;
+    let mut points = Vec::with_capacity(segments + 1);
+    for index in 0..=segments {
+        let phase = index as f32 / segments as f32;
+        let value = fm_operator_waveform_sample(waveform, phase);
+        let x = left + (right - left) * phase;
+        points.push(pos2(x, mid - value * amplitude));
+    }
+    clipped.add(Shape::line(
+        points.clone(),
+        Stroke::new(
+            (4.0 * zoom).clamp(2.0, 5.5),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha / 6),
+        ),
+    ));
+    clipped.add(Shape::line(
+        points,
+        Stroke::new(
+            (1.4 * zoom).clamp(1.0, 2.2),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha),
+        ),
+    ));
+    if !enabled {
+        clipped.text(
+            pos2(rect.max.x - 8.0 * zoom, rect.min.y + 10.0 * zoom),
+            Align2::RIGHT_CENTER,
+            tr("OFF", "OFF"),
+            FontId::proportional((8.0 * zoom).max(1.0)),
+            accent,
+        );
+    }
+}
+
 /// Paints the FM Synth section headers (Pitch / Octave / Level / Pan), separators, themed knob
-/// labels and the selected operator ADSR stage.
+/// labels, selected-operator waveform preview, operator envelope stage and global amplitude stage.
 #[allow(clippy::too_many_arguments)]
 fn paint_fm_synth_module_labels(
     painter: &egui::Painter,
@@ -5566,7 +5757,19 @@ fn paint_fm_synth_module_labels(
         header_font.clone(),
         accent,
     );
-    let header = format!("OP {} EG", op + 1);
+    if let Some(rect_canvas) = layout.fm_waveform_display {
+        paint_fm_waveform_display(
+            painter,
+            origin,
+            view,
+            zoom,
+            control,
+            op,
+            rect_canvas,
+            accent,
+        );
+    }
+    let op_header = format!("OP {} EG", op + 1);
     paint_amplitude_stage(
         painter,
         origin,
@@ -5574,10 +5777,22 @@ fn paint_fm_synth_module_labels(
         zoom,
         control,
         content,
-        layout,
+        &layout.fm_op_amp_stage(),
         accent,
         FM_PARAM_EG_MODE,
-        &header,
+        &op_header,
+    );
+    paint_amplitude_stage(
+        painter,
+        origin,
+        view,
+        zoom,
+        control,
+        content,
+        &layout.global_amp_stage(),
+        accent,
+        FM_PARAM_AMP_EG_MODE,
+        "Amplitude",
     );
 }
 
@@ -6437,7 +6652,10 @@ fn paint_module_display(
                 .round()
                 .clamp(0.0, (FM_ALGORITHM_COUNT - 1) as f64)
                 as usize;
-            paint_fm_algorithm_diagram(&clipped, display, zoom, accent, algorithm);
+            if algorithm < FM_ALGORITHMS.len() {
+                paint_fm_algorithm_diagram(&clipped, display, zoom, accent, algorithm);
+            }
+            // The custom routing matrix is interactive and painted by draw_module_controls.
         }
         ModuleKind::Sampler | ModuleKind::Granular => {
             // Stereo waveform overview (min/max envelope) with a position playhead.
@@ -11091,7 +11309,7 @@ fn draw_amplitude_stage_controls(
     mode_id: ParamId,
     accent: Color32,
     control: &ModuleControl,
-    layout: &ModuleControlLayout,
+    stage: &AmplitudeStageView<'_>,
     origin: Pos2,
     view: CanvasView,
     pointer_over_overlay: bool,
@@ -11102,7 +11320,7 @@ fn draw_amplitude_stage_controls(
     for (digital, rect_canvas, label, tooltip) in [
         (
             true,
-            layout.wavetable_amp_digital,
+            stage.digital,
             "D",
             tr(
                 "Digital envelope (linear attack/decay/release)",
@@ -11111,7 +11329,7 @@ fn draw_amplitude_stage_controls(
         ),
         (
             false,
-            layout.wavetable_amp_analog,
+            stage.analog,
             "A",
             tr(
                 "Analog envelope (exponential attack/decay/release)",
@@ -11128,7 +11346,7 @@ fn draw_amplitude_stage_controls(
         }
         let response = ui.interact(
             screen,
-            Id::new(("together_module_amp_mode", node.id, kind.id(), label)),
+            Id::new(("together_module_amp_mode", node.id, kind.id(), mode_id, label)),
             if pointer_over_overlay {
                 Sense::hover()
             } else {
@@ -11189,7 +11407,7 @@ fn draw_amplitude_stage_controls(
         }
     }
 
-    for (id, rect_canvas) in &layout.wavetable_amp_sliders {
+    for (id, rect_canvas) in stage.sliders {
         let id = *id;
         let Some(descriptor) = module_parameter_descriptor(kind, id) else {
             continue;
@@ -11332,7 +11550,7 @@ fn draw_amplitude_stage_controls(
 
     // Editable numeric value boxes under each amplitude slider: click to type a value with the
     // keyboard, double click to restore the default.
-    for (id, rect_canvas) in &layout.wavetable_amp_values {
+    for (id, rect_canvas) in stage.values {
         let id = *id;
         let Some(descriptor) = module_parameter_descriptor(kind, id) else {
             continue;
@@ -11516,6 +11734,420 @@ fn draw_module_theme_swatches(
             updated.theme_color = if is_selected { None } else { Some(*color) };
             control.set_state(&updated);
             shared.request_set_module_state(node.id, updated);
+        }
+    }
+}
+
+/// Canvas-space rectangles of the FM Synth custom routing matrix drawn inside the algorithm
+/// display area.
+#[derive(Clone, Copy)]
+struct FmCustomMatrixRects {
+    labels: [Rect; FM_OPERATOR_COUNT],
+    targets: [[Rect; FM_OPERATOR_COUNT]; FM_OPERATOR_COUNT],
+    outputs: [Rect; FM_OPERATOR_COUNT],
+    enables: [Rect; FM_OPERATOR_COUNT],
+    target_headers: [Rect; FM_OPERATOR_COUNT],
+    output_header: Rect,
+    enable_header: Rect,
+}
+
+fn fm_custom_matrix_rects(display: Rect) -> FmCustomMatrixRects {
+    let pad = 4.0;
+    let label_w = 28.0;
+    let out_w = 38.0;
+    let enable_w = 30.0;
+    let gap = 3.0;
+    let target_w = ((display.width() - pad * 2.0 - label_w - out_w - enable_w - gap * 5.0) / 4.0)
+        .max(10.0);
+    let x_label = display.min.x + pad;
+    let x_targets = x_label + label_w + gap;
+    let target_x = |target: usize| x_targets + target as f32 * (target_w + gap);
+    let x_out = x_targets + 4.0 * target_w + 4.0 * gap;
+    let x_enable = x_out + out_w + gap;
+    let header_top = display.min.y + 2.0;
+    let header_h = 10.0;
+    let rows_top = display.min.y + 13.0;
+    let row_h = ((display.max.y - 2.0 - rows_top) / 4.0).max(8.0);
+    let button_h = (row_h - 3.0).max(5.0);
+    let target_headers = std::array::from_fn(|target| {
+        Rect::from_min_max(
+            pos2(target_x(target), header_top),
+            pos2(target_x(target) + target_w, header_top + header_h),
+        )
+    });
+    let output_header = Rect::from_min_max(
+        pos2(x_out, header_top),
+        pos2(x_out + out_w, header_top + header_h),
+    );
+    let enable_header = Rect::from_min_max(
+        pos2(x_enable, header_top),
+        pos2(x_enable + enable_w, header_top + header_h),
+    );
+    let labels = std::array::from_fn(|op| {
+        let y = rows_top + op as f32 * row_h;
+        Rect::from_min_max(
+            pos2(x_label, y),
+            pos2(x_label + label_w, y + button_h),
+        )
+    });
+    let targets = std::array::from_fn(|source| {
+        let y = rows_top + source as f32 * row_h;
+        std::array::from_fn(|target| {
+            Rect::from_min_max(
+                pos2(target_x(target), y),
+                pos2(target_x(target) + target_w, y + button_h),
+            )
+        })
+    });
+    let outputs = std::array::from_fn(|op| {
+        let y = rows_top + op as f32 * row_h;
+        Rect::from_min_max(
+            pos2(x_out, y),
+            pos2(x_out + out_w, y + button_h),
+        )
+    });
+    let enables = std::array::from_fn(|op| {
+        let y = rows_top + op as f32 * row_h;
+        Rect::from_min_max(
+            pos2(x_enable, y),
+            pos2(x_enable + enable_w, y + button_h),
+        )
+    });
+    FmCustomMatrixRects {
+        labels,
+        targets,
+        outputs,
+        enables,
+        target_headers,
+        output_header,
+        enable_header,
+    }
+}
+
+fn fm_edges_mask(control: &ModuleControl, operator: usize) -> u8 {
+    (control.parameter(fm_operator_edges_id(operator)).clamp(0.0, 1.0) * 15.0).round() as u8
+        & 0x0F
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_fm_matrix_toggle(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    accent: Color32,
+    zoom: f32,
+    row_enabled: bool,
+) {
+    let fill = if active {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 70)
+    } else if hovered {
+        CARD_HOVER
+    } else {
+        Color32::from_rgb(32, 32, 35)
+    };
+    let border = if active || hovered {
+        accent
+    } else {
+        BORDER_DIM
+    };
+    let text_color = if active {
+        accent
+    } else if row_enabled {
+        TEXT_COLOR
+    } else {
+        TEXT_DIM
+    };
+    let radius = corner_radius(zoom, 2.0);
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0f32, border),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional((7.5 * zoom).max(1.0)),
+        text_color,
+    );
+}
+
+/// Draws and edits the custom FM routing matrix: per-operator modulation targets, output/carrier
+/// toggle and enable toggle. Connections that would create a cycle are refused with a toast.
+#[allow(clippy::too_many_arguments)]
+fn draw_fm_custom_matrix(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    accent: Color32,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let Some(display_canvas) = layout.display else {
+        return;
+    };
+    let rects = fm_custom_matrix_rects(display_canvas);
+    let zoom = view.zoom;
+    let header_font = FontId::proportional((7.5 * zoom).max(1.0));
+    let cell_font = FontId::proportional((8.5 * zoom).max(1.0));
+    let header_color = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 190);
+    {
+        let painter = ui.painter();
+        for (target, rect) in rects.target_headers.iter().enumerate() {
+            painter.text(
+                rect_to_screen(origin, view, *rect).center(),
+                Align2::CENTER_CENTER,
+                format!("→{}", target + 1),
+                header_font.clone(),
+                header_color,
+            );
+        }
+        painter.text(
+            rect_to_screen(origin, view, rects.output_header).center(),
+            Align2::CENTER_CENTER,
+            "OUT",
+            header_font.clone(),
+            header_color,
+        );
+        painter.text(
+            rect_to_screen(origin, view, rects.enable_header).center(),
+            Align2::CENTER_CENTER,
+            "ON",
+            header_font,
+            header_color,
+        );
+    }
+    let mut edges = [0u8; FM_OPERATOR_COUNT];
+    let mut carriers = [false; FM_OPERATOR_COUNT];
+    let mut enabled = [false; FM_OPERATOR_COUNT];
+    for op in 0..FM_OPERATOR_COUNT {
+        edges[op] = fm_edges_mask(control, op);
+        carriers[op] = control.parameter(fm_operator_out_id(op)) >= 0.5;
+        enabled[op] = control.parameter(fm_operator_enable_id(op)) >= 0.5;
+    }
+    for source in 0..FM_OPERATOR_COUNT {
+        let op_enabled = enabled[source];
+        ui.painter().text(
+            rect_to_screen(origin, view, rects.labels[source]).left_center(),
+            Align2::LEFT_CENTER,
+            format!("OP{}", source + 1),
+            cell_font.clone(),
+            if op_enabled {
+                accent
+            } else {
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 90)
+            },
+        );
+        for (target, target_rect) in rects.targets[source].iter().enumerate() {
+            let screen = rect_to_screen(origin, view, *target_rect);
+            let is_self = source == target;
+            let active = edges[source] & (1u8 << target) != 0;
+            let response = ui.interact(
+                screen,
+                Id::new(("together_fm_edge", node.id, source, target)),
+                if pointer_over_overlay || is_self {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
+            );
+            let hovered = !pointer_over_overlay && !is_self && response.hovered();
+            let (fill, border, text_color) = if is_self {
+                (
+                    Color32::from_rgb(22, 22, 25),
+                    BORDER_DIM,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 35),
+                )
+            } else if active {
+                (
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 70),
+                    accent,
+                    accent,
+                )
+            } else if hovered {
+                (CARD_HOVER, accent, TEXT_COLOR)
+            } else {
+                (
+                    Color32::from_rgb(32, 32, 35),
+                    BORDER_DIM,
+                    if op_enabled { TEXT_COLOR } else { TEXT_DIM },
+                )
+            };
+            let radius = corner_radius(zoom, 2.0);
+            let painter = ui.painter();
+            painter.rect_filled(screen, radius, fill);
+            painter.rect_stroke(
+                screen,
+                radius,
+                Stroke::new(1.0f32, border),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                screen.center(),
+                Align2::CENTER_CENTER,
+                format!("{}", target + 1),
+                FontId::proportional((9.0 * zoom).max(1.0)),
+                text_color,
+            );
+            let clicked = !pointer_over_overlay && !is_self && response.clicked();
+            let tooltip = if is_self {
+                tr(
+                    "Self-modulation uses the Feedback knob on OP4",
+                    "L'auto-modulation passe par le bouton Feedback sur OP4",
+                )
+                .to_string()
+            } else {
+                tr_fmt!(
+                    "OP{} modulates OP{}",
+                    "OP{} module OP{}",
+                    source + 1,
+                    target + 1
+                )
+            };
+            let _ = response
+                .on_hover_cursor(if is_self {
+                    egui::CursorIcon::Default
+                } else {
+                    egui::CursorIcon::PointingHand
+                })
+                .on_hover_text(tooltip);
+            if clicked {
+                let bit = 1u8 << target;
+                if active {
+                    let new_mask = edges[source] & !bit;
+                    commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        fm_operator_edges_id(source),
+                        new_mask as f32 / 15.0,
+                    );
+                    edges[source] = new_mask;
+                } else {
+                    let new_mask = edges[source] | bit;
+                    let mut candidate = edges;
+                    candidate[source] = new_mask;
+                    if fm_custom_order(candidate).is_none() {
+                        state.local_error = Some((
+                            tr(
+                                "FM routing: that connection would create a cycle",
+                                "Routage FM : cette connexion créerait un cycle",
+                            )
+                            .to_string(),
+                            Instant::now(),
+                        ));
+                    } else {
+                        commit_module_parameter_edit(
+                            graph,
+                            shared,
+                            node.id,
+                            control,
+                            state,
+                            host_sync,
+                            fm_operator_edges_id(source),
+                            new_mask as f32 / 15.0,
+                        );
+                        edges[source] = new_mask;
+                    }
+                }
+            }
+        }
+        let out_screen = rect_to_screen(origin, view, rects.outputs[source]);
+        let out_response = ui.interact(
+            out_screen,
+            Id::new(("together_fm_out", node.id, source)),
+            if pointer_over_overlay {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        paint_fm_matrix_toggle(
+            ui.painter(),
+            out_screen,
+            "OUT",
+            carriers[source],
+            !pointer_over_overlay && out_response.hovered(),
+            accent,
+            zoom,
+            op_enabled,
+        );
+        let out_clicked = !pointer_over_overlay && out_response.clicked();
+        let _ = out_response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tr_fmt!(
+                "OP{} sends audio to the output",
+                "OP{} envoie l'audio vers la sortie",
+                source + 1
+            ));
+        if out_clicked {
+            let value = if carriers[source] { 0.0 } else { 1.0 };
+            commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                fm_operator_out_id(source),
+                value,
+            );
+            carriers[source] = value >= 0.5;
+        }
+        let enable_screen = rect_to_screen(origin, view, rects.enables[source]);
+        let enable_response = ui.interact(
+            enable_screen,
+            Id::new(("together_fm_enable", node.id, source)),
+            if pointer_over_overlay {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        paint_fm_matrix_toggle(
+            ui.painter(),
+            enable_screen,
+            if enabled[source] { "ON" } else { "OFF" },
+            enabled[source],
+            !pointer_over_overlay && enable_response.hovered(),
+            accent,
+            zoom,
+            true,
+        );
+        let enable_clicked = !pointer_over_overlay && enable_response.clicked();
+        let _ = enable_response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tr_fmt!(
+                "Enable/disable OP{}",
+                "Activer/désactiver OP{}",
+                source + 1
+            ));
+        if enable_clicked {
+            let value = if enabled[source] { 0.0 } else { 1.0 };
+            commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                fm_operator_enable_id(source),
+                value,
+            );
+            enabled[source] = value >= 0.5;
         }
     }
 }
@@ -11745,7 +12377,7 @@ fn draw_module_controls(
             16,
             accent,
             control,
-            &layout,
+            &layout.global_amp_stage(),
             origin,
             view,
             pointer_over_overlay,
@@ -11872,7 +12504,7 @@ fn draw_module_controls(
             20,
             accent,
             control,
-            &layout,
+            &layout.global_amp_stage(),
             origin,
             view,
             pointer_over_overlay,
@@ -11891,6 +12523,26 @@ fn draw_module_controls(
         );
     }
     if kind == ModuleKind::FmSynth {
+        let algorithm = module_plain_value(ModuleKind::FmSynth, control, FM_PARAM_ALGORITHM)
+            .round()
+            .clamp(0.0, (FM_ALGORITHM_COUNT - 1) as f64)
+            as usize;
+        if algorithm == FM_CUSTOM_ALGORITHM_INDEX {
+            draw_fm_custom_matrix(
+                ui,
+                graph,
+                shared,
+                node,
+                control,
+                &layout,
+                origin,
+                view,
+                pointer_over_overlay,
+                accent,
+                state,
+                host_sync,
+            );
+        }
         draw_amplitude_stage_controls(
             ui,
             graph,
@@ -11900,7 +12552,23 @@ fn draw_module_controls(
             FM_PARAM_EG_MODE,
             accent,
             control,
-            &layout,
+            &layout.fm_op_amp_stage(),
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+        draw_amplitude_stage_controls(
+            ui,
+            graph,
+            shared,
+            node,
+            ModuleKind::FmSynth,
+            FM_PARAM_AMP_EG_MODE,
+            accent,
+            control,
+            &layout.global_amp_stage(),
             origin,
             view,
             pointer_over_overlay,
@@ -32255,7 +32923,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut state = UiState::default();
-        state.canvas.zoom = 0.70;
+        state.canvas.zoom = 0.50;
         state.canvas.pan = Vec2::ZERO;
         let frame = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
             headless_canvas_frame_with_input(
@@ -32287,7 +32955,10 @@ mod tests {
             "Fine",
             "Wave",
             "Sine",
+            "Enable",
             "OP 1 EG",
+            "Amplitude",
+            "AMP",
             "A",
             "D",
             "S",
@@ -32380,6 +33051,38 @@ mod tests {
                 .0,
             Color32::from_rgb(target_color[0], target_color[1], target_color[2]),
             "the whole FM Synth module theme must follow the selected swatch"
+        );
+        // Selecting the Custom algorithm shows the interactive routing matrix.
+        control.set_parameter(FM_PARAM_ALGORITHM, 1.0);
+        let custom_frame = frame(&mut state, Vec::new(), 1.1);
+        assert!(rendered_text_center(&custom_frame, "→1").is_some());
+        assert!(rendered_text_center(&custom_frame, "OUT").is_some());
+        let matrix = fm_custom_matrix_rects(layout.display.expect("algorithm display"));
+        let op4_to_op1 = rect_to_screen(
+            geometry.origin,
+            geometry.view,
+            matrix.targets[3][0],
+        );
+        click_at_pos(&mut state, op4_to_op1.center(), 1.2);
+        let expected_mask = 5.0 / 15.0;
+        assert!(
+            wait_until(
+                || (control.parameter(fm_operator_edges_id(3)) - expected_mask).abs() < 1e-4,
+                Duration::from_secs(5)
+            ),
+            "clicking OP4 -> OP1 must add the modulation edge"
+        );
+        // A connection that would create a cycle is refused.
+        let op1_to_op2 = rect_to_screen(
+            geometry.origin,
+            geometry.view,
+            matrix.targets[0][1],
+        );
+        click_at_pos(&mut state, op1_to_op2.center(), 1.4);
+        assert_eq!(
+            fm_edges_mask(&control, 0),
+            0,
+            "a cyclic modulation edge must be refused"
         );
         slot.deactivate();
         drop(slot);

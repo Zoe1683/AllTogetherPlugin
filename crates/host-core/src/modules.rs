@@ -7,7 +7,7 @@
 //! and MIDI events are only written into preallocated output buffers (capacity guarded).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{HostError, Result};
 use crate::graph::NodeId;
@@ -2790,8 +2790,12 @@ const OSCILLATOR_PARAMS: [ModuleParamDescriptor; 20] = [
 ];
 
 const FM_ALGORITHM_LABELS: EnumLabels = EnumLabels {
-    en: &["Alg 1", "Alg 2", "Alg 3", "Alg 4", "Alg 5", "Alg 6", "Alg 7", "Alg 8"],
-    fr: &["Alg 1", "Alg 2", "Alg 3", "Alg 4", "Alg 5", "Alg 6", "Alg 7", "Alg 8"],
+    en: &[
+        "Alg 1", "Alg 2", "Alg 3", "Alg 4", "Alg 5", "Alg 6", "Alg 7", "Alg 8", "Custom",
+    ],
+    fr: &[
+        "Alg 1", "Alg 2", "Alg 3", "Alg 4", "Alg 5", "Alg 6", "Alg 7", "Alg 8", "Personnalisé",
+    ],
 };
 
 const FM_EG_MODE_LABELS: EnumLabels = EnumLabels {
@@ -2872,8 +2876,12 @@ const FM_OPERATOR_WAVEFORM_LABELS: EnumLabels = EnumLabels {
 
 /// Number of operators of the FM Synth module.
 pub const FM_OPERATOR_COUNT: usize = 4;
-/// Number of selectable FM algorithms.
-pub const FM_ALGORITHM_COUNT: usize = 8;
+/// Number of preset FM algorithms (indices `0..FM_PRESET_ALGORITHM_COUNT`).
+pub const FM_PRESET_ALGORITHM_COUNT: usize = 8;
+/// Number of selectable FM algorithms including the custom routing matrix at index 8.
+pub const FM_ALGORITHM_COUNT: usize = FM_PRESET_ALGORITHM_COUNT + 1;
+/// Algorithm index of the user-defined routing matrix.
+pub const FM_CUSTOM_ALGORITHM_INDEX: usize = FM_PRESET_ALGORITHM_COUNT;
 /// Maximum modulation index (radians) reached at 100 % operator level.
 const FM_MOD_INDEX_MAX: f32 = 4.0;
 /// Maximum feedback depth (radians) reached at 100 % feedback.
@@ -2918,6 +2926,31 @@ pub const fn fm_operator_waveform_id(operator: usize) -> ParamId {
     FM_WAVEFORM_PARAM_BASE + operator as ParamId
 }
 
+/// Global amplitude/VCA envelope parameters (ADSR + EG mode) of the FM Synth module.
+pub const FM_PARAM_AMP_ATTACK: ParamId = 43;
+pub const FM_PARAM_AMP_DECAY: ParamId = 44;
+pub const FM_PARAM_AMP_SUSTAIN: ParamId = 45;
+pub const FM_PARAM_AMP_RELEASE: ParamId = 46;
+pub const FM_PARAM_AMP_EG_MODE: ParamId = 47;
+/// First parameter id of the per-operator custom routing masks (4 bits per operator).
+pub const FM_CUSTOM_EDGES_BASE: ParamId = 48;
+/// First parameter id of the per-operator custom output/carrier toggles.
+pub const FM_CUSTOM_OUT_BASE: ParamId = 52;
+/// First parameter id of the per-operator enable toggles.
+pub const FM_OPERATOR_ENABLE_BASE: ParamId = 56;
+/// Custom modulation target mask of `operator` (`0..4`, bits 0..3 = target OP1..OP4).
+pub const fn fm_operator_edges_id(operator: usize) -> ParamId {
+    FM_CUSTOM_EDGES_BASE + operator as ParamId
+}
+/// Custom output/carrier toggle of `operator` (`0..4`).
+pub const fn fm_operator_out_id(operator: usize) -> ParamId {
+    FM_CUSTOM_OUT_BASE + operator as ParamId
+}
+/// Enable toggle of `operator` (`0..4`).
+pub const fn fm_operator_enable_id(operator: usize) -> ParamId {
+    FM_OPERATOR_ENABLE_BASE + operator as ParamId
+}
+
 /// Topology of one FM Synth algorithm. Operator indices are `0..=3` (OP1..OP4).
 #[derive(Debug, Clone, Copy)]
 pub struct FmAlgorithm {
@@ -2931,8 +2964,37 @@ pub struct FmAlgorithm {
     pub depth: [u8; FM_OPERATOR_COUNT],
 }
 
-/// The eight 4-operator FM algorithms offered by the FM Synth module.
-pub const FM_ALGORITHMS: [FmAlgorithm; FM_ALGORITHM_COUNT] = [
+/// Computes an evaluation order for custom modulation target masks (modulators before their
+/// targets). Returns `None` when the routing graph contains a cycle.
+pub fn fm_custom_order(edges: [u8; FM_OPERATOR_COUNT]) -> Option<[u8; FM_OPERATOR_COUNT]> {
+    let mut indegree = [0u8; FM_OPERATOR_COUNT];
+    for (from, &mask) in edges.iter().enumerate() {
+        for (to, degree) in indegree.iter_mut().enumerate() {
+            if from != to && mask & (1u8 << to) != 0 {
+                *degree += 1;
+            }
+        }
+    }
+    let mut order = [0u8; FM_OPERATOR_COUNT];
+    let mut written = 0usize;
+    let mut used = [false; FM_OPERATOR_COUNT];
+    while written < FM_OPERATOR_COUNT {
+        let op = (0..FM_OPERATOR_COUNT).find(|&op| !used[op] && indegree[op] == 0)?;
+        used[op] = true;
+        order[written] = op as u8;
+        written += 1;
+        let mask = edges[op];
+        for (to, degree) in indegree.iter_mut().enumerate() {
+            if op != to && mask & (1u8 << to) != 0 {
+                *degree = degree.saturating_sub(1);
+            }
+        }
+    }
+    Some(order)
+}
+
+/// The eight preset 4-operator FM algorithms offered by the FM Synth module.
+pub const FM_ALGORITHMS: [FmAlgorithm; FM_PRESET_ALGORITHM_COUNT] = [
     // 1: 4 -> 3 -> 2 -> 1 (one carrier, four-level stack).
     FmAlgorithm {
         edges: &[(3, 2), (2, 1), (1, 0)],
@@ -2991,7 +3053,7 @@ pub const FM_ALGORITHMS: [FmAlgorithm; FM_ALGORITHM_COUNT] = [
     },
 ];
 
-const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 42] = [
+const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 59] = [
     ModuleParamDescriptor {
         id: 1,
         key: "algorithm",
@@ -3001,9 +3063,9 @@ const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 42] = [
         short_title_fr: "Algo",
         units: "",
         default_normalized: 0.0,
-        step_count: 7,
+        step_count: 8,
         min_plain: 0.0,
-        max_plain: 7.0,
+        max_plain: 8.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Enum(&FM_ALGORITHM_LABELS),
     },
@@ -3621,6 +3683,261 @@ const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 42] = [
         max_plain: 31.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Enum(&FM_OPERATOR_WAVEFORM_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 43,
+        key: "amp_attack",
+        title_en: "Amp attack",
+        title_fr: "Attaque ampli",
+        short_title_en: "A",
+        short_title_fr: "A",
+        units: "s",
+        default_normalized: 0.174_742_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 44,
+        key: "amp_decay",
+        title_en: "Amp decay",
+        title_fr: "Déclin ampli",
+        short_title_en: "D",
+        short_title_fr: "D",
+        units: "s",
+        default_normalized: 0.599_485,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 45,
+        key: "amp_sustain",
+        title_en: "Amp sustain",
+        title_fr: "Maintien ampli",
+        short_title_en: "S",
+        short_title_fr: "S",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 46,
+        key: "amp_release",
+        title_en: "Amp release",
+        title_fr: "Relâchement ampli",
+        short_title_en: "R",
+        short_title_fr: "R",
+        units: "s",
+        default_normalized: 0.575_257_5,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 47,
+        key: "amp_eg_mode",
+        title_en: "Amp EG mode",
+        title_fr: "Mode enveloppe ampli",
+        short_title_en: "EG mode",
+        short_title_fr: "Mode EG",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_EG_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 48,
+        key: "op1_edges",
+        title_en: "OP1 modulation targets",
+        title_fr: "Cibles de modulation OP1",
+        short_title_en: "Edges",
+        short_title_fr: "Cibles",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 15,
+        min_plain: 0.0,
+        max_plain: 15.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 49,
+        key: "op2_edges",
+        title_en: "OP2 modulation targets",
+        title_fr: "Cibles de modulation OP2",
+        short_title_en: "Edges",
+        short_title_fr: "Cibles",
+        units: "",
+        default_normalized: 1.0 / 15.0,
+        step_count: 15,
+        min_plain: 0.0,
+        max_plain: 15.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 50,
+        key: "op3_edges",
+        title_en: "OP3 modulation targets",
+        title_fr: "Cibles de modulation OP3",
+        short_title_en: "Edges",
+        short_title_fr: "Cibles",
+        units: "",
+        default_normalized: 2.0 / 15.0,
+        step_count: 15,
+        min_plain: 0.0,
+        max_plain: 15.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 51,
+        key: "op4_edges",
+        title_en: "OP4 modulation targets",
+        title_fr: "Cibles de modulation OP4",
+        short_title_en: "Edges",
+        short_title_fr: "Cibles",
+        units: "",
+        default_normalized: 4.0 / 15.0,
+        step_count: 15,
+        min_plain: 0.0,
+        max_plain: 15.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 52,
+        key: "op1_out",
+        title_en: "OP1 to output",
+        title_fr: "OP1 vers sortie",
+        short_title_en: "Out",
+        short_title_fr: "Sortie",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 53,
+        key: "op2_out",
+        title_en: "OP2 to output",
+        title_fr: "OP2 vers sortie",
+        short_title_en: "Out",
+        short_title_fr: "Sortie",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 54,
+        key: "op3_out",
+        title_en: "OP3 to output",
+        title_fr: "OP3 vers sortie",
+        short_title_en: "Out",
+        short_title_fr: "Sortie",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 55,
+        key: "op4_out",
+        title_en: "OP4 to output",
+        title_fr: "OP4 vers sortie",
+        short_title_en: "Out",
+        short_title_fr: "Sortie",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 56,
+        key: "op1_enabled",
+        title_en: "OP1 enabled",
+        title_fr: "OP1 actif",
+        short_title_en: "On",
+        short_title_fr: "Actif",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 57,
+        key: "op2_enabled",
+        title_en: "OP2 enabled",
+        title_fr: "OP2 actif",
+        short_title_en: "On",
+        short_title_fr: "Actif",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 58,
+        key: "op3_enabled",
+        title_en: "OP3 enabled",
+        title_fr: "OP3 actif",
+        short_title_en: "On",
+        short_title_fr: "Actif",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 59,
+        key: "op4_enabled",
+        title_en: "OP4 enabled",
+        title_fr: "OP4 actif",
+        short_title_en: "On",
+        short_title_fr: "Actif",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
     },
 ];
 
@@ -10041,6 +10358,19 @@ fn build_fm_operator_waveforms() -> Vec<f32> {
     table
 }
 
+/// Shared precomputed operator waveform table (normalized, zero-mean frames).
+static FM_OPERATOR_WAVEFORM_TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+
+/// Returns the shared precomputed operator waveform table (built once off the audio thread).
+pub fn fm_operator_waveform_table() -> &'static [f32] {
+    FM_OPERATOR_WAVEFORM_TABLE.get_or_init(build_fm_operator_waveforms)
+}
+
+/// One normalized waveform sample for UI previews; `phase` is in cycles.
+pub fn fm_operator_waveform_sample(waveform: usize, phase: f32) -> f32 {
+    fm_waveform_lookup(fm_operator_waveform_table(), waveform, phase)
+}
+
 /// Reads one operator waveform with linear interpolation; `phase` is in cycles (wrapped).
 #[inline]
 fn fm_waveform_lookup(table: &[f32], waveform: usize, phase: f32) -> f32 {
@@ -10064,6 +10394,8 @@ struct FmOpRuntime {
     freq_ratio: f32,
     /// Selected waveform index (`0..FM_WAVEFORM_COUNT`).
     waveform: usize,
+    /// Whether the operator is active (disabled operators output and modulate nothing).
+    enabled: bool,
     /// Operator output / modulation depth (`0..=1`).
     level: f32,
     attack_inc: f32,
@@ -10086,6 +10418,10 @@ struct FmSynthVoice {
     stages: [WavetableAmpStage; FM_OPERATOR_COUNT],
     envelopes: [f32; FM_OPERATOR_COUNT],
     release_steps: [f32; FM_OPERATOR_COUNT],
+    /// Global amplitude/VCA envelope of the voice.
+    amp_stage: WavetableAmpStage,
+    amp_envelope: f32,
+    amp_release_step: f32,
     /// Previous output of operator 4 used by its self-feedback loop.
     feedback_state: f32,
 }
@@ -10101,14 +10437,17 @@ impl FmSynthVoice {
         stages: [WavetableAmpStage::Release; FM_OPERATOR_COUNT],
         envelopes: [0.0; FM_OPERATOR_COUNT],
         release_steps: [0.0; FM_OPERATOR_COUNT],
+        amp_stage: WavetableAmpStage::Release,
+        amp_envelope: 0.0,
+        amp_release_step: 0.0,
         feedback_state: 0.0,
     };
 }
 
 struct FmSynthModule {
     control: Arc<ModuleControl>,
-    /// Precomputed, normalized operator waveform frames (read-only on the audio thread).
-    waveforms: Vec<f32>,
+    /// Shared precomputed, normalized operator waveform frames (read-only on the audio thread).
+    waveforms: &'static [f32],
     sample_rate: f64,
     voices: [FmSynthVoice; FM_MAX_VOICES],
     next_age: u64,
@@ -10119,7 +10458,7 @@ impl FmSynthModule {
     fn new(control: Arc<ModuleControl>) -> Self {
         Self {
             control,
-            waveforms: build_fm_operator_waveforms(),
+            waveforms: fm_operator_waveform_table(),
             sample_rate: 48_000.0,
             voices: [FmSynthVoice::SILENT; FM_MAX_VOICES],
             next_age: 1,
@@ -10133,6 +10472,7 @@ impl FmSynthModule {
         key: u8,
         velocity: f32,
         runtime: &[FmOpRuntime; FM_OPERATOR_COUNT],
+        amp: &WavetableAmpRuntime,
     ) {
         let velocity = if velocity.is_finite() {
             velocity.clamp(0.0, 1.0)
@@ -10140,7 +10480,7 @@ impl FmSynthModule {
             0.0
         };
         if velocity <= 0.0 {
-            self.release_note(channel, key, runtime);
+            self.release_note(channel, key, runtime, amp);
             return;
         }
         let slot = self.voices.iter().position(|voice| !voice.active).unwrap_or_else(|| {
@@ -10165,6 +10505,9 @@ impl FmSynthModule {
             stages: [WavetableAmpStage::Attack; FM_OPERATOR_COUNT],
             envelopes: [0.0; FM_OPERATOR_COUNT],
             release_steps: [0.0; FM_OPERATOR_COUNT],
+            amp_stage: WavetableAmpStage::Attack,
+            amp_envelope: 0.0,
+            amp_release_step: 0.0,
             feedback_state: 0.0,
         };
         self.next_age = self.next_age.wrapping_add(1);
@@ -10175,6 +10518,7 @@ impl FmSynthModule {
         channel: u8,
         key: u8,
         runtime: &[FmOpRuntime; FM_OPERATOR_COUNT],
+        amp: &WavetableAmpRuntime,
     ) {
         let channel = channel & 0x0F;
         for voice in &mut self.voices {
@@ -10186,6 +10530,11 @@ impl FmSynthModule {
                             voice.envelopes[op] / runtime[op].release_samples.max(1.0);
                     }
                 }
+                if voice.amp_stage != WavetableAmpStage::Release {
+                    voice.amp_stage = WavetableAmpStage::Release;
+                    voice.amp_release_step =
+                        voice.amp_envelope / amp.release_samples.max(1.0);
+                }
             }
         }
     }
@@ -10194,6 +10543,7 @@ impl FmSynthModule {
         &mut self,
         event: MidiEvent,
         runtime: &[FmOpRuntime; FM_OPERATOR_COUNT],
+        amp: &WavetableAmpRuntime,
     ) {
         match event {
             MidiEvent::NoteOn {
@@ -10201,9 +10551,9 @@ impl FmSynthModule {
                 key,
                 velocity,
                 ..
-            } => self.start_note(channel, key, velocity, runtime),
+            } => self.start_note(channel, key, velocity, runtime, amp),
             MidiEvent::NoteOff { channel, key, .. } => {
-                self.release_note(channel, key, runtime);
+                self.release_note(channel, key, runtime, amp);
             }
             MidiEvent::PitchBend { channel, value, .. } => {
                 let slot = usize::from(channel & 0x0F);
@@ -10261,24 +10611,100 @@ impl BuiltinModule for FmSynthModule {
         let sample_rate = context.sample_rate as f32;
         let algorithm_index =
             discrete(context.parameters, FM_PARAM_ALGORITHM, FM_ALGORITHM_COUNT);
-        let algorithm = &FM_ALGORITHMS[algorithm_index];
+        // Preset topology or user-defined custom routing (modulator target masks).
+        let (targets, carriers, order) = if algorithm_index < FM_PRESET_ALGORITHM_COUNT {
+            let algorithm = &FM_ALGORITHMS[algorithm_index];
+            let mut targets = [0u8; FM_OPERATOR_COUNT];
+            for &(from, to) in algorithm.edges {
+                targets[from as usize] |= 1u8 << to;
+            }
+            (targets, algorithm.carriers, algorithm.order)
+        } else {
+            let mut targets = [0u8; FM_OPERATOR_COUNT];
+            for (op, target) in targets.iter_mut().enumerate() {
+                *target = (discrete(
+                    context.parameters,
+                    fm_operator_edges_id(op),
+                    16,
+                ) as u8)
+                    & 0x0F
+                    & !(1u8 << op);
+            }
+            let (targets, order) = match fm_custom_order(targets) {
+                Some(order) => (targets, order),
+                // Corrupted/cyclic custom routing falls back to no modulation edges.
+                None => ([0u8; FM_OPERATOR_COUNT], [0, 1, 2, 3]),
+            };
+            let mut carriers = 0u8;
+            for op in 0..FM_OPERATOR_COUNT {
+                if param(context.parameters, fm_operator_out_id(op)) >= 0.5 {
+                    carriers |= 1u8 << op;
+                }
+            }
+            (targets, carriers, order)
+        };
+        let mut enabled_mask = 0u8;
+        for op in 0..FM_OPERATOR_COUNT {
+            if param(context.parameters, fm_operator_enable_id(op)) >= 0.5 {
+                enabled_mask |= 1u8 << op;
+            }
+        }
         // Keep multi-carrier algorithms at a comparable loudness without clipping.
-        let carrier_scale = 1.0 / (algorithm.carriers.count_ones().max(1) as f32).sqrt();
+        let active_carriers = (carriers & enabled_mask).count_ones().max(1);
+        let carrier_scale = 1.0 / (active_carriers as f32).sqrt();
         let pitch = -24.0 + 48.0 * param(context.parameters, FM_PARAM_PITCH);
         let octave = -4.0 + 8.0 * param(context.parameters, FM_PARAM_OCTAVE);
         let level = param(context.parameters, FM_PARAM_LEVEL);
         let pan = -1.0 + 2.0 * param(context.parameters, FM_PARAM_PAN);
         let bend_range = param(context.parameters, FM_PARAM_BEND) * 24.0;
         let feedback = param(context.parameters, FM_PARAM_FEEDBACK) * FM_FEEDBACK_MAX;
-        let velocity_amount = param(context.parameters, FM_PARAM_VELOCITY);
+        let op_digital = param(context.parameters, FM_PARAM_EG_MODE) >= 0.5;
+        let amp_digital = param(context.parameters, FM_PARAM_AMP_EG_MODE) >= 0.5;
+        let amp_attack_seconds = FM_SYNTH_PARAMS[FM_PARAM_AMP_ATTACK as usize - 1]
+            .normalized_to_plain(param(context.parameters, FM_PARAM_AMP_ATTACK))
+            as f32;
+        let amp_decay_seconds = FM_SYNTH_PARAMS[FM_PARAM_AMP_DECAY as usize - 1]
+            .normalized_to_plain(param(context.parameters, FM_PARAM_AMP_DECAY))
+            as f32;
+        let amp_sustain = param(context.parameters, FM_PARAM_AMP_SUSTAIN);
+        let amp_release_seconds = FM_SYNTH_PARAMS[FM_PARAM_AMP_RELEASE as usize - 1]
+            .normalized_to_plain(param(context.parameters, FM_PARAM_AMP_RELEASE))
+            as f32;
+        let amp_attack_samples = (amp_attack_seconds.max(0.001) * sample_rate).max(1.0);
+        let amp_decay_samples = (amp_decay_seconds.max(0.001) * sample_rate).max(1.0);
+        let amp_release_samples = (amp_release_seconds.max(0.001) * sample_rate).max(1.0);
         let gain_db = FM_SYNTH_PARAMS[FM_PARAM_GAIN as usize - 1]
             .normalized_to_plain(param(context.parameters, FM_PARAM_GAIN)) as f32;
-        let digital = param(context.parameters, FM_PARAM_EG_MODE) >= 0.5;
+        let amp_runtime = WavetableAmpRuntime {
+            attack_inc: 1.0 / amp_attack_samples,
+            decay_inc: (1.0 - amp_sustain).max(0.0) / amp_decay_samples,
+            sustain: amp_sustain,
+            release_samples: amp_release_samples,
+            attack_coeff: if amp_digital {
+                0.0
+            } else {
+                1.0 - (-4.6 / amp_attack_samples).exp()
+            },
+            decay_coeff: if amp_digital {
+                0.0
+            } else {
+                1.0 - (-4.6 / amp_decay_samples).exp()
+            },
+            release_coeff: if amp_digital {
+                0.0
+            } else {
+                (-6.9 / amp_release_samples).exp()
+            },
+            velocity_amount: param(context.parameters, FM_PARAM_VELOCITY),
+            gain: 10.0f32.powf(gain_db / 20.0),
+            digital: amp_digital,
+        };
 
         let inv_tau = 1.0 / std::f32::consts::TAU;
         let mut runtime = [FmOpRuntime {
             freq_ratio: 1.0,
             waveform: 0,
+            enabled: true,
             level: 0.0,
             attack_inc: 1.0,
             decay_inc: 0.0,
@@ -10326,35 +10752,36 @@ impl BuiltinModule for FmSynthModule {
                 fm_operator_waveform_id(op),
                 FM_WAVEFORM_COUNT,
             );
+            let enabled = param(context.parameters, fm_operator_enable_id(op)) >= 0.5;
             let attack_samples = (attack_seconds.max(0.001) * sample_rate).max(1.0);
             let decay_samples = (decay_seconds.max(0.001) * sample_rate).max(1.0);
             let release_samples = (release_seconds.max(0.001) * sample_rate).max(1.0);
             runtime[op] = FmOpRuntime {
                 freq_ratio: ratio * 2.0f32.powf(fine / 1200.0),
                 waveform,
+                enabled,
                 level: op_level,
                 attack_inc: 1.0 / attack_samples,
                 decay_inc: (1.0 - sustain).max(0.0) / decay_samples,
                 sustain,
                 release_samples,
-                attack_coeff: if digital {
+                attack_coeff: if op_digital {
                     0.0
                 } else {
                     1.0 - (-4.6 / attack_samples).exp()
                 },
-                decay_coeff: if digital {
+                decay_coeff: if op_digital {
                     0.0
                 } else {
                     1.0 - (-4.6 / decay_samples).exp()
                 },
-                release_coeff: if digital {
+                release_coeff: if op_digital {
                     0.0
                 } else {
                     (-6.9 / release_samples).exp()
                 },
             };
         }
-        let gain = 10.0f32.powf(gain_db / 20.0);
         let pan_angle = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
         let pan_left = pan_angle.cos();
         let pan_right = pan_angle.sin();
@@ -10383,7 +10810,7 @@ impl BuiltinModule for FmSynthModule {
         for sample in 0..n {
             while event_index < events.len() && events[event_index].offset() as usize <= sample {
                 let event = events[event_index];
-                self.apply_midi_event(event, &runtime);
+                self.apply_midi_event(event, &runtime, &amp_runtime);
                 event_index += 1;
             }
             let mut out_left = 0.0f32;
@@ -10398,7 +10825,7 @@ impl BuiltinModule for FmSynthModule {
                     let mut stage = voice.stages[op];
                     match stage {
                         WavetableAmpStage::Attack => {
-                            if digital {
+                            if op_digital {
                                 envelope += rt.attack_inc;
                                 if envelope >= 1.0 {
                                     envelope = 1.0;
@@ -10413,7 +10840,7 @@ impl BuiltinModule for FmSynthModule {
                             }
                         }
                         WavetableAmpStage::Decay => {
-                            if digital {
+                            if op_digital {
                                 envelope -= rt.decay_inc;
                                 if envelope <= rt.sustain {
                                     envelope = rt.sustain;
@@ -10431,7 +10858,7 @@ impl BuiltinModule for FmSynthModule {
                             envelope = rt.sustain;
                         }
                         WavetableAmpStage::Release => {
-                            if digital {
+                            if op_digital {
                                 envelope -= voice.release_steps[op];
                             } else {
                                 envelope *= rt.release_coeff;
@@ -10444,12 +10871,57 @@ impl BuiltinModule for FmSynthModule {
                     voice.envelopes[op] = envelope;
                     voice.stages[op] = stage;
                 }
-                if voice
-                    .stages
-                    .iter()
-                    .all(|stage| *stage == WavetableAmpStage::Release)
-                    && voice.envelopes.iter().all(|envelope| *envelope <= 0.0005)
-                {
+                let mut amp_envelope = voice.amp_envelope;
+                let mut amp_stage = voice.amp_stage;
+                match amp_stage {
+                    WavetableAmpStage::Attack => {
+                        if amp_runtime.digital {
+                            amp_envelope += amp_runtime.attack_inc;
+                            if amp_envelope >= 1.0 {
+                                amp_envelope = 1.0;
+                                amp_stage = WavetableAmpStage::Decay;
+                            }
+                        } else {
+                            amp_envelope += (1.0 - amp_envelope) * amp_runtime.attack_coeff;
+                            if amp_envelope >= 0.998 {
+                                amp_envelope = 1.0;
+                                amp_stage = WavetableAmpStage::Decay;
+                            }
+                        }
+                    }
+                    WavetableAmpStage::Decay => {
+                        if amp_runtime.digital {
+                            amp_envelope -= amp_runtime.decay_inc;
+                            if amp_envelope <= amp_runtime.sustain {
+                                amp_envelope = amp_runtime.sustain;
+                                amp_stage = WavetableAmpStage::Sustain;
+                            }
+                        } else {
+                            amp_envelope +=
+                                (amp_runtime.sustain - amp_envelope) * amp_runtime.decay_coeff;
+                            if (amp_envelope - amp_runtime.sustain).abs() <= 0.002 {
+                                amp_envelope = amp_runtime.sustain;
+                                amp_stage = WavetableAmpStage::Sustain;
+                            }
+                        }
+                    }
+                    WavetableAmpStage::Sustain => {
+                        amp_envelope = amp_runtime.sustain;
+                    }
+                    WavetableAmpStage::Release => {
+                        if amp_runtime.digital {
+                            amp_envelope -= voice.amp_release_step;
+                        } else {
+                            amp_envelope *= amp_runtime.release_coeff;
+                        }
+                        if amp_envelope <= 0.0005 {
+                            amp_envelope = 0.0;
+                        }
+                    }
+                }
+                voice.amp_envelope = amp_envelope;
+                voice.amp_stage = amp_stage;
+                if voice.amp_stage == WavetableAmpStage::Release && voice.amp_envelope <= 0.0005 {
                     voice.active = false;
                     continue;
                 }
@@ -10459,12 +10931,15 @@ impl BuiltinModule for FmSynthModule {
                     + self.pitch_bend[usize::from(voice.channel & 0x0F)] * bend_range;
                 let base_freq = 440.0 * 2.0f32.powf(base_semis / 12.0);
                 let mut raw = [0.0f32; FM_OPERATOR_COUNT];
-                for &op in &algorithm.order {
+                for &op in &order {
                     let op = op as usize;
+                    if !runtime[op].enabled {
+                        raw[op] = 0.0;
+                        continue;
+                    }
                     let mut phase_mod = 0.0f32;
-                    for &(from, to) in algorithm.edges {
-                        if to as usize == op {
-                            let from = from as usize;
+                    for (from, &mask) in targets.iter().enumerate() {
+                        if mask & (1u8 << op) != 0 {
                             phase_mod += raw[from]
                                 * voice.envelopes[from]
                                 * runtime[from].level
@@ -10476,7 +10951,7 @@ impl BuiltinModule for FmSynthModule {
                     }
                     let phase_cycles = voice.phases[op] + phase_mod * inv_tau;
                     raw[op] = fm_waveform_lookup(
-                        &self.waveforms,
+                        self.waveforms,
                         runtime[op].waveform,
                         phase_cycles,
                     );
@@ -10484,18 +10959,27 @@ impl BuiltinModule for FmSynthModule {
                         (base_freq * runtime[op].freq_ratio / sample_rate).clamp(0.0, 0.49);
                     voice.phases[op] = (voice.phases[op] + phase_inc).fract();
                 }
-                voice.feedback_state = raw[FM_OPERATOR_COUNT - 1]
-                    * voice.envelopes[FM_OPERATOR_COUNT - 1]
-                    * runtime[FM_OPERATOR_COUNT - 1].level;
+                voice.feedback_state = if runtime[FM_OPERATOR_COUNT - 1].enabled {
+                    raw[FM_OPERATOR_COUNT - 1]
+                        * voice.envelopes[FM_OPERATOR_COUNT - 1]
+                        * runtime[FM_OPERATOR_COUNT - 1].level
+                } else {
+                    0.0
+                };
                 let mut carrier = 0.0f32;
                 for op in 0..FM_OPERATOR_COUNT {
-                    if algorithm.carriers & (1u8 << op) != 0 {
+                    if carriers & (1u8 << op) != 0 && runtime[op].enabled {
                         carrier += raw[op] * voice.envelopes[op] * runtime[op].level;
                     }
                 }
-                let velocity_factor = 1.0 - velocity_amount
-                    + velocity_amount * voice.velocity.clamp(0.0, 1.0);
-                let amplitude = carrier * velocity_factor * level * gain * carrier_scale;
+                let velocity_factor = 1.0 - amp_runtime.velocity_amount
+                    + amp_runtime.velocity_amount * voice.velocity.clamp(0.0, 1.0);
+                let amplitude = carrier
+                    * voice.amp_envelope
+                    * velocity_factor
+                    * level
+                    * amp_runtime.gain
+                    * carrier_scale;
                 out_left += amplitude * pan_left;
                 out_right += amplitude * pan_right;
             }
@@ -14835,7 +15319,7 @@ mod tests {
         assert_eq!(ports.midi_inputs, 1);
         assert_eq!(ports.midi_outputs, 0);
         let params = kind.parameters();
-        assert_eq!(params.len(), 42);
+        assert_eq!(params.len(), 59);
         assert!(params.len() <= MODULE_MAX_PARAMETERS);
         let state = ModuleState::default_for(kind);
         assert_eq!(state.params.len(), params.len());
@@ -14845,9 +15329,20 @@ mod tests {
             ModuleParamFormat::Enum(labels) => {
                 assert_eq!(labels.labels(Language::En).len(), FM_ALGORITHM_COUNT);
                 assert_eq!(labels.labels(Language::Fr).len(), FM_ALGORITHM_COUNT);
+                assert_eq!(labels.labels(Language::En)[FM_CUSTOM_ALGORITHM_INDEX], "Custom");
+                assert_eq!(
+                    labels.labels(Language::Fr)[FM_CUSTOM_ALGORITHM_INDEX],
+                    "Personnalisé"
+                );
             }
             other => panic!("expected enum format, got {other:?}"),
         }
+        assert_eq!(
+            fm_custom_order([0, 1, 2, 4]),
+            Some([3, 2, 1, 0]),
+            "default custom chain 4 -> 3 -> 2 -> 1"
+        );
+        assert_eq!(fm_custom_order([2, 1, 0, 0]), None, "cycle must be rejected");
         for (op, expected) in ["1.00x", "2.00x", "1.00x", "3.00x"].into_iter().enumerate() {
             let descriptor =
                 module_parameter_descriptor(kind, fm_operator_parameter_id(op, FM_OP_RATIO))
@@ -15115,6 +15610,118 @@ mod tests {
     }
 
     #[test]
+    fn fm_synth_custom_routing_operator_disable_and_global_amp_envelope() {
+        let state = ModuleState::default_for(ModuleKind::FmSynth);
+        let note = [vec![fm_note_on(0, 69, 1.0)]];
+        let render = |params: &[f32]| -> Vec<f32> {
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+            module.configure(48_000.0, 512).expect("configure");
+            stereo_block(&mut *module, params, &note, 4096).0
+        };
+        // Custom algorithm defaults to the 4 -> 3 -> 2 -> 1 chain with OP1 as carrier.
+        let mut custom = state.params.clone();
+        custom[FM_PARAM_ALGORITHM as usize - 1] =
+            FM_CUSTOM_ALGORITHM_INDEX as f32 / (FM_ALGORITHM_COUNT - 1) as f32;
+        custom[FM_PARAM_FEEDBACK as usize - 1] = 0.0;
+        custom[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+        let chain = render(&custom);
+        assert!(peak_of(&chain) > 0.1, "custom chain must sound");
+        // Disabling the carrier OP1 silences the output.
+        let mut disabled = custom.clone();
+        disabled[fm_operator_enable_id(0) as usize - 1] = 0.0;
+        let silent = render(&disabled);
+        assert!(
+            peak_of(&silent) < 1e-5,
+            "disabled carrier must be silent: {}",
+            peak_of(&silent)
+        );
+        // Disabling a modulator (OP2) changes the timbre.
+        let mut mod_off = custom.clone();
+        mod_off[fm_operator_enable_id(1) as usize - 1] = 0.0;
+        let mod_off_left = render(&mod_off);
+        let diff = chain
+            .iter()
+            .zip(mod_off_left.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff > 1e-2,
+            "disabling a modulator must change the sound (diff {diff})"
+        );
+        // Direct custom edge OP2 -> OP1 (other edges cleared).
+        let mut direct = custom.clone();
+        direct[fm_operator_edges_id(0) as usize - 1] = 0.0;
+        direct[fm_operator_edges_id(1) as usize - 1] = 1.0 / 15.0;
+        direct[fm_operator_edges_id(2) as usize - 1] = 0.0;
+        direct[fm_operator_edges_id(3) as usize - 1] = 0.0;
+        direct[fm_operator_parameter_id(1, FM_OP_LEVEL) as usize - 1] = 0.8;
+        let direct_left = render(&direct);
+        assert!(peak_of(&direct_left) > 0.1);
+        assert_ne!(
+            direct_left, chain,
+            "custom edge routing must change the output"
+        );
+        // Custom output toggle: OP2 added as a second carrier.
+        let mut two_carriers = direct.clone();
+        two_carriers[fm_operator_out_id(1) as usize - 1] = 1.0;
+        let two_left = render(&two_carriers);
+        assert_ne!(
+            two_left, direct_left,
+            "adding a custom carrier must change the output"
+        );
+        assert_eq!(fm_custom_order([0b0010, 0b0001, 0, 0]), None);
+
+        // Global amplitude envelope: slow attack starts quiet and ramps up.
+        let mut slow = state.params.clone();
+        slow[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+        slow[FM_PARAM_AMP_ATTACK as usize - 1] =
+            FM_SYNTH_PARAMS[FM_PARAM_AMP_ATTACK as usize - 1].plain_to_normalized(0.5);
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+        module.configure(48_000.0, 512).expect("configure");
+        let (early, _) = stereo_block(&mut *module, &slow, &note, 2400);
+        let (late, _) = stereo_block(&mut *module, &slow, &[Vec::new()], 24_000);
+        assert!(
+            peak_of(&early) < 0.15,
+            "global amp attack should start quiet: {}",
+            peak_of(&early)
+        );
+        assert!(
+            peak_of(&late) > 0.2,
+            "global amp attack should reach full level: {}",
+            peak_of(&late)
+        );
+        // Global sustain 0 with a short decay fades a held note.
+        let mut decay = state.params.clone();
+        decay[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+        decay[FM_PARAM_AMP_SUSTAIN as usize - 1] = 0.0;
+        decay[FM_PARAM_AMP_DECAY as usize - 1] =
+            FM_SYNTH_PARAMS[FM_PARAM_AMP_DECAY as usize - 1].plain_to_normalized(0.05);
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+        module.configure(48_000.0, 512).expect("configure");
+        let _ = stereo_block(&mut *module, &decay, &note, 480);
+        let (tail, _) = stereo_block(&mut *module, &decay, &[Vec::new()], 12_000);
+        let tail_tail = &tail[tail.len() - 1024..];
+        assert!(
+            peak_of(tail_tail) < 1e-3,
+            "global amp decay to 0 should fade the note: {}",
+            peak_of(tail_tail)
+        );
+        // Gain param lowers the output level.
+        let mut quiet = state.params.clone();
+        quiet[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+        quiet[FM_PARAM_GAIN as usize - 1] =
+            FM_SYNTH_PARAMS[FM_PARAM_GAIN as usize - 1].plain_to_normalized(-60.0);
+        let quiet_left = render(&quiet);
+        assert!(
+            peak_of(&quiet_left) < peak_of(&chain) * 0.01,
+            "gain must scale the output"
+        );
+    }
+
+    #[test]
     fn fm_synth_feedback_and_operator_envelopes_shape_the_sound() {
         let state = ModuleState::default_for(ModuleKind::FmSynth);
         let note = [vec![fm_note_on(0, 69, 1.0)]];
@@ -15171,6 +15778,9 @@ mod tests {
             params[FM_PARAM_VELOCITY as usize - 1] = 0.0;
             params[fm_operator_parameter_id(0, FM_OP_RELEASE) as usize - 1] =
                 FM_SYNTH_PARAMS[fm_operator_parameter_id(0, FM_OP_RELEASE) as usize - 1]
+                    .plain_to_normalized(release_seconds);
+            params[FM_PARAM_AMP_RELEASE as usize - 1] =
+                FM_SYNTH_PARAMS[FM_PARAM_AMP_RELEASE as usize - 1]
                     .plain_to_normalized(release_seconds);
             let control = Arc::new(ModuleControl::new(&state));
             let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
