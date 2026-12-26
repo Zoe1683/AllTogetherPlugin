@@ -168,7 +168,10 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   (120 s), so slow-initializing modules (large binaries or plugins starting licensing services on
   first load) are not recorded as false failures. VST3 shell binaries that export no plugin class
   at all (for example an installed Waves WaveShell version whose plugins belong to another shell)
-  are skipped silently instead of being reported as scan failures.
+  are skipped silently instead of being reported as scan failures. When a VST3 factory leaves the
+  per-class vendor field empty (Native Instruments, Arturia, iZotope, MeldaProduction, Kilohearts,
+  ...), the vendor declared by `IPluginFactory::getFactoryInfo` is used instead, so the browser can
+  group those plugins under their manufacturer after the next scan.
 - **Linux platform notes**: the host plugin's own egui interface, VST3/CLAP hosting, audio/MIDI
   routing, parameters, state, automation and the standalone application work on Linux x86_64.
   Hosted plugin editor windows (`IPlugView`/`clap_plugin_gui`) and thumbnail capture are currently

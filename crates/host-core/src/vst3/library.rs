@@ -210,6 +210,18 @@ pub fn list_vst3_classes(path: &Path) -> Result<Vec<Vst3ClassInfo>> {
 pub(crate) fn read_classes(factory: &ComPtr<IPluginFactory>) -> Result<Vec<Vst3ClassInfo>> {
     let factory3 = factory.cast::<IPluginFactory3>();
     let factory2 = factory.cast::<IPluginFactory2>();
+    // Many factories leave the per-class `vendor` field empty (Native Instruments, Arturia,
+    // iZotope, MeldaProduction, Kilohearts, ...) and only declare the manufacturer in the factory
+    // info. Use that as a fallback so these plugins can be grouped by vendor in the browser.
+    // SAFETY: `PFactoryInfo` is a plain C struct valid when zero-initialized.
+    let mut factory_info: PFactoryInfo = unsafe { zeroed() };
+    // SAFETY: `factory` is a valid COM pointer and `factory_info` is writable for one
+    // `PFactoryInfo`; on failure the zero-initialized buffer stays empty.
+    let factory_vendor = if unsafe { factory.getFactoryInfo(&mut factory_info) } == kResultOk {
+        cstr_array_to_string(&factory_info.vendor).trim().to_string()
+    } else {
+        String::new()
+    };
     // SAFETY: factory is a valid COM pointer obtained from the loaded module.
     let count = unsafe { factory.countClasses() };
     if count < 0 {
@@ -233,7 +245,7 @@ pub(crate) fn read_classes(factory: &ComPtr<IPluginFactory>) -> Result<Vec<Vst3C
                     name: wstr_to_string(&info.name),
                     class_flags: info.classFlags,
                     sub_categories: cstr_array_to_string(&info.subCategories),
-                    vendor: wstr_to_string(&info.vendor),
+                    vendor: vendor_with_fallback(wstr_to_string(&info.vendor), &factory_vendor),
                     version: wstr_to_string(&info.version),
                     sdk_version: wstr_to_string(&info.sdkVersion),
                 });
@@ -253,7 +265,10 @@ pub(crate) fn read_classes(factory: &ComPtr<IPluginFactory>) -> Result<Vec<Vst3C
                     name: cstr_array_to_string(&info.name),
                     class_flags: info.classFlags,
                     sub_categories: cstr_array_to_string(&info.subCategories),
-                    vendor: cstr_array_to_string(&info.vendor),
+                    vendor: vendor_with_fallback(
+                        cstr_array_to_string(&info.vendor),
+                        &factory_vendor,
+                    ),
                     version: cstr_array_to_string(&info.version),
                     sdk_version: cstr_array_to_string(&info.sdkVersion),
                 });
@@ -274,12 +289,23 @@ pub(crate) fn read_classes(factory: &ComPtr<IPluginFactory>) -> Result<Vec<Vst3C
             name: cstr_array_to_string(&info.name),
             class_flags: 0,
             sub_categories: String::new(),
-            vendor: String::new(),
+            vendor: factory_vendor.clone(),
             version: String::new(),
             sdk_version: String::new(),
         });
     }
     Ok(classes)
+}
+
+/// Keeps the class-level vendor when the plugin declares one, otherwise falls back to the vendor
+/// from `IPluginFactory::getFactoryInfo`.
+fn vendor_with_fallback(class_vendor: String, factory_vendor: &str) -> String {
+    let trimmed = class_vendor.trim();
+    if trimmed.is_empty() {
+        factory_vendor.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Creates a COM object of class `cid` implementing interface `T` from `factory`.
@@ -301,4 +327,26 @@ pub(crate) fn create_object<T: vst3::Interface>(
     // it in a ComPtr takes ownership of that reference.
     let ptr = unsafe { ComPtr::<T>::from_raw(obj as *mut T) };
     ptr.ok_or_else(|| HostError::Other(format!("{call} returned a null interface pointer")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vendor_with_fallback;
+
+    #[test]
+    fn vendor_falls_back_to_factory_info_when_class_vendor_is_empty() {
+        assert_eq!(
+            vendor_with_fallback(String::new(), "Native Instruments"),
+            "Native Instruments"
+        );
+        assert_eq!(
+            vendor_with_fallback("   ".to_string(), "Arturia"),
+            "Arturia"
+        );
+        assert_eq!(vendor_with_fallback(String::new(), ""), "");
+        assert_eq!(
+            vendor_with_fallback(" Tracktion ".to_string(), "Fallback"),
+            "Tracktion"
+        );
+    }
 }
