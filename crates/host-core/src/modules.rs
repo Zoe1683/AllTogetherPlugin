@@ -2469,7 +2469,7 @@ const OSCILLATOR_MODULATION_MODE_LABELS: EnumLabels = EnumLabels {
     fr: &["Phase (PM)", "Fréquence (FM)"],
 };
 
-const OSCILLATOR_PARAMS: [ModuleParamDescriptor; 8] = [
+const OSCILLATOR_PARAMS: [ModuleParamDescriptor; 20] = [
     ModuleParamDescriptor {
         id: 1,
         key: "waveform",
@@ -2589,6 +2589,186 @@ const OSCILLATOR_PARAMS: [ModuleParamDescriptor; 8] = [
         max_plain: 1.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Balance,
+    },
+    ModuleParamDescriptor {
+        id: 9,
+        key: "octave",
+        title_en: "Octave",
+        title_fr: "Octave",
+        short_title_en: "Octave",
+        short_title_fr: "Octave",
+        units: "oct",
+        default_normalized: 0.5,
+        step_count: 8,
+        min_plain: -4.0,
+        max_plain: 4.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Octaves,
+    },
+    ModuleParamDescriptor {
+        id: 10,
+        key: "unison_voices",
+        title_en: "Unison voices",
+        title_fr: "Voix unison",
+        short_title_en: "Voices",
+        short_title_fr: "Voix",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 15,
+        min_plain: 1.0,
+        max_plain: 16.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 11,
+        key: "unison_detune",
+        title_en: "Unison detune",
+        title_fr: "Désaccord unison",
+        short_title_en: "Detune",
+        short_title_fr: "Désaccord",
+        units: "%",
+        default_normalized: 0.2,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 12,
+        key: "phase",
+        title_en: "Phase",
+        title_fr: "Phase",
+        short_title_en: "Phase",
+        short_title_fr: "Phase",
+        units: "°",
+        default_normalized: 0.0,
+        step_count: 360,
+        min_plain: 0.0,
+        max_plain: 360.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Degrees,
+    },
+    ModuleParamDescriptor {
+        id: 13,
+        key: "phase_spread",
+        title_en: "Phase spread",
+        title_fr: "Dispersion de phase",
+        short_title_en: "Spread",
+        short_title_fr: "Dispersion",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 14,
+        key: "amp_attack",
+        title_en: "Amp attack",
+        title_fr: "Attaque ampli",
+        short_title_en: "A",
+        short_title_fr: "A",
+        units: "s",
+        default_normalized: 0.175,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 15,
+        key: "amp_decay",
+        title_en: "Amp decay",
+        title_fr: "Déclin ampli",
+        short_title_en: "D",
+        short_title_fr: "D",
+        units: "s",
+        default_normalized: 0.545,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 16,
+        key: "amp_sustain",
+        title_en: "Amp sustain",
+        title_fr: "Maintien ampli",
+        short_title_en: "S",
+        short_title_fr: "S",
+        units: "%",
+        default_normalized: 0.75,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 17,
+        key: "amp_release",
+        title_en: "Amp release",
+        title_fr: "Relâchement ampli",
+        short_title_en: "R",
+        short_title_fr: "R",
+        units: "s",
+        default_normalized: 0.425,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 18,
+        key: "amp_velocity",
+        title_en: "Velocity sensitivity",
+        title_fr: "Sensibilité à la vélocité",
+        short_title_en: "Vel",
+        short_title_fr: "Vel",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 19,
+        key: "amp_gain",
+        title_en: "Amp gain",
+        title_fr: "Gain ampli",
+        short_title_en: "Gain",
+        short_title_fr: "Gain",
+        units: "dB",
+        default_normalized: 0.833_333_3,
+        step_count: 0,
+        min_plain: -60.0,
+        max_plain: 12.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decibels,
+    },
+    ModuleParamDescriptor {
+        id: 20,
+        key: "amp_eg_mode",
+        title_en: "Amp EG mode",
+        title_fr: "Mode enveloppe ampli",
+        short_title_en: "EG mode",
+        short_title_fr: "Mode EG",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&WAVETABLE_AMP_MODE_LABELS),
     },
 ];
 
@@ -3541,6 +3721,8 @@ impl ModuleState {
             self.wavetable = wavetable::DEFAULT_WAVETABLE_KEY.to_string();
         } else if self.kind != ModuleKind::Wavetable {
             self.wavetable.clear();
+        }
+        if !matches!(self.kind, ModuleKind::Wavetable | ModuleKind::Oscillator) {
             self.theme_color = None;
         }
         if matches!(self.kind, ModuleKind::Sampler | ModuleKind::Granular) {
@@ -8409,16 +8591,21 @@ fn oscillator_lookup(table: &Wavetable, waveform: usize, phase: f32) -> f32 {
     frame[index0] + (frame[index1] - frame[index0]) * mix
 }
 
+const OSCILLATOR_UNISON_MAX: usize = 16;
+
 struct OscillatorModule {
     control: Arc<ModuleControl>,
     table: Wavetable,
     sample_rate: f64,
-    phase: f32,
+    phases: [f32; OSCILLATOR_UNISON_MAX],
+    phase_seeds: [f32; OSCILLATOR_UNISON_MAX],
+    rng: u64,
     current_semis: f32,
     target_semis: f32,
-    gate: f32,
-    gate_target: f32,
-    velocity_gain: f32,
+    stage: WavetableAmpStage,
+    release_step: f32,
+    envelope: f32,
+    velocity: f32,
     held: [u8; OSCILLATOR_HELD_NOTES],
     held_count: usize,
     pitch_bend: f32,
@@ -8426,20 +8613,36 @@ struct OscillatorModule {
 
 impl OscillatorModule {
     fn new(control: Arc<ModuleControl>) -> Self {
-        Self {
+        let mut module = Self {
             control,
             table: oscillator_wavetable(),
             sample_rate: 48_000.0,
-            phase: 0.0,
+            phases: [0.0; OSCILLATOR_UNISON_MAX],
+            phase_seeds: [0.0; OSCILLATOR_UNISON_MAX],
+            rng: 0x9E37_79B9_7F4A_7C15,
             current_semis: 0.0,
             target_semis: 0.0,
-            gate: 0.0,
-            gate_target: 0.0,
-            velocity_gain: 0.8,
+            stage: WavetableAmpStage::Release,
+            release_step: 0.0,
+            envelope: 0.0,
+            velocity: 1.0,
             held: [0; OSCILLATOR_HELD_NOTES],
             held_count: 0,
             pitch_bend: 0.0,
+        };
+        for index in 0..OSCILLATOR_UNISON_MAX {
+            let seed = module.random_unit();
+            module.phase_seeds[index] = seed;
         }
+        module
+    }
+
+    fn random_unit(&mut self) -> f32 {
+        self.rng = self
+            .rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.rng >> 40) as u32) as f32 / (1u32 << 24) as f32
     }
 
     fn push_held(&mut self, key: u8) {
@@ -8460,11 +8663,24 @@ impl OscillatorModule {
         self.held_count += 1;
     }
 
-    fn note_on(&mut self, key: u8, velocity: f32, pitch: f32, gliding: bool) {
+    fn note_on(
+        &mut self,
+        key: u8,
+        velocity: f32,
+        pitch: f32,
+        gliding: bool,
+        amp: &WavetableAmpRuntime,
+    ) {
+        let was_held = self.held_count > 0;
         self.push_held(key);
         self.target_semis = key as f32 - 69.0 + pitch;
-        // Snap to the first note (or when glide is zero); glide only between held notes.
-        if !gliding || self.gate_target <= 0.0 {
+        // Snap to the first note (or when glide is zero or the envelope has finished); glide
+        // only between held notes.
+        if !gliding
+            || !was_held
+            || self.stage == WavetableAmpStage::Release
+            || self.envelope <= 0.0
+        {
             self.current_semis = self.target_semis;
         }
         let velocity = if velocity.is_finite() {
@@ -8473,14 +8689,20 @@ impl OscillatorModule {
             0.0
         };
         if velocity <= 0.0 {
-            self.note_off(key, pitch);
+            self.note_off(key, pitch, amp);
             return;
         }
-        self.velocity_gain = 0.3 + 0.7 * velocity;
-        self.gate_target = 1.0;
+        self.velocity = velocity;
+        if !was_held || self.stage == WavetableAmpStage::Release {
+            if self.envelope <= 0.0005 {
+                self.envelope = 0.0;
+            }
+            self.stage = WavetableAmpStage::Attack;
+            self.release_step = 0.0;
+        }
     }
 
-    fn note_off(&mut self, key: u8, pitch: f32) {
+    fn note_off(&mut self, key: u8, pitch: f32, amp: &WavetableAmpRuntime) {
         if let Some(index) = self.held[..self.held_count]
             .iter()
             .rposition(|held| *held == key)
@@ -8489,16 +8711,20 @@ impl OscillatorModule {
             self.held_count -= 1;
         }
         if self.held_count == 0 {
-            self.gate_target = 0.0;
+            if self.stage != WavetableAmpStage::Release {
+                self.stage = WavetableAmpStage::Release;
+                self.release_step = self.envelope / amp.release_samples.max(1.0);
+            }
         } else {
             self.target_semis = self.held[self.held_count - 1] as f32 - 69.0 + pitch;
         }
     }
 
-    fn all_notes_off(&mut self) {
+    fn panic_all_notes_off(&mut self) {
         self.held_count = 0;
-        self.gate_target = 0.0;
-        self.gate = 0.0;
+        self.stage = WavetableAmpStage::Release;
+        self.release_step = 0.0;
+        self.envelope = 0.0;
     }
 }
 
@@ -8522,9 +8748,13 @@ impl BuiltinModule for OscillatorModule {
     fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
         validate_configure(sample_rate, max_block_size)?;
         self.sample_rate = sample_rate;
-        self.phase = 0.0;
-        self.gate = 0.0;
-        self.gate_target = 0.0;
+        self.phases = [0.0; OSCILLATOR_UNISON_MAX];
+        self.current_semis = 0.0;
+        self.target_semis = 0.0;
+        self.stage = WavetableAmpStage::Release;
+        self.release_step = 0.0;
+        self.envelope = 0.0;
+        self.velocity = 1.0;
         self.held_count = 0;
         self.pitch_bend = 0.0;
         self.control.set_phase(0.0);
@@ -8549,8 +8779,7 @@ impl BuiltinModule for OscillatorModule {
         if self.held_count > 0 {
             // Follow live Pitch changes / modulation on held notes instead of only applying the
             // pitch sampled at the last note event.
-            self.target_semis =
-                self.held[self.held_count - 1] as f32 - 69.0 + pitch;
+            self.target_semis = self.held[self.held_count - 1] as f32 - 69.0 + pitch;
         }
         let glide_requested = param(context.parameters, 3) * 2.0;
         let bend_range = param(context.parameters, 4) * 24.0;
@@ -8558,11 +8787,56 @@ impl BuiltinModule for OscillatorModule {
         let fm_mode = discrete(context.parameters, 6, 2); // 0 = PM, 1 = FM
         let level = param(context.parameters, 7);
         let pan = -1.0 + 2.0 * param(context.parameters, 8);
-        let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
-        let pan_left = angle.cos();
-        let pan_right = angle.sin();
-        let attack_coeff = 1.0 - (-1.0 / (0.002 * sample_rate)).exp();
-        let release_coeff = 1.0 - (-1.0 / (0.006 * sample_rate)).exp();
+        let octave = -4.0 + 8.0 * param(context.parameters, 9);
+        let unison = (1.0 + 15.0 * param(context.parameters, 10))
+            .round()
+            .clamp(1.0, OSCILLATOR_UNISON_MAX as f32) as usize;
+        let detune = param(context.parameters, 11);
+        let phase_offset = param(context.parameters, 12);
+        let phase_spread = param(context.parameters, 13);
+        let attack_seconds =
+            OSCILLATOR_PARAMS[13].normalized_to_plain(param(context.parameters, 14)) as f32;
+        let decay_seconds =
+            OSCILLATOR_PARAMS[14].normalized_to_plain(param(context.parameters, 15)) as f32;
+        let sustain = param(context.parameters, 16);
+        let release_seconds =
+            OSCILLATOR_PARAMS[16].normalized_to_plain(param(context.parameters, 17)) as f32;
+        let velocity_amount = param(context.parameters, 18);
+        let gain_db =
+            OSCILLATOR_PARAMS[18].normalized_to_plain(param(context.parameters, 19)) as f32;
+        let digital = param(context.parameters, 20) >= 0.5;
+        let attack_samples = (attack_seconds.max(0.001) * sample_rate).max(1.0);
+        let decay_samples = (decay_seconds.max(0.001) * sample_rate).max(1.0);
+        let release_samples = (release_seconds.max(0.001) * sample_rate).max(1.0);
+        let attack_coeff = if digital {
+            0.0
+        } else {
+            1.0 - (-4.6 / attack_samples).exp()
+        };
+        let decay_coeff = if digital {
+            0.0
+        } else {
+            1.0 - (-4.6 / decay_samples).exp()
+        };
+        let release_coeff = if digital {
+            0.0
+        } else {
+            (-6.9 / release_samples).exp()
+        };
+        let amp_runtime = WavetableAmpRuntime {
+            attack_inc: 1.0 / attack_samples,
+            decay_inc: (1.0 - sustain).max(0.0) / decay_samples,
+            sustain,
+            release_samples,
+            attack_coeff,
+            decay_coeff,
+            release_coeff,
+            velocity_amount,
+            gain: 10.0f32.powf(gain_db / 20.0),
+            digital,
+        };
+        let unison_gain = 1.0 / (unison as f32).sqrt();
+        let spread_x = if unison > 1 { 0.5 } else { 0.0 };
         let glide_coeff = if glide_requested > 0.0001 {
             1.0 - (-1.0 / (glide_requested * sample_rate)).exp()
         } else {
@@ -8592,7 +8866,7 @@ impl BuiltinModule for OscillatorModule {
             .map(|buffer| buffer.as_slice())
             .unwrap_or(&[]);
         let mut event_index = 0usize;
-        let mut last_phase = self.phase;
+        let mut last_phase = self.phases[0];
         let mut last_frequency = 440.0f32 * 2.0f32.powf(self.current_semis / 12.0);
         for sample in 0..n {
             while event_index < events.len() && events[event_index].offset() as usize <= sample {
@@ -8600,10 +8874,16 @@ impl BuiltinModule for OscillatorModule {
                     MidiEvent::NoteOn {
                         key, velocity, ..
                     } if velocity > 0.0 => {
-                        self.note_on(key, velocity, pitch, glide_requested > 0.0001);
+                        self.note_on(
+                            key,
+                            velocity,
+                            pitch,
+                            glide_requested > 0.0001,
+                            &amp_runtime,
+                        );
                     }
                     MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => {
-                        self.note_off(key, pitch);
+                        self.note_off(key, pitch, &amp_runtime);
                     }
                     MidiEvent::PitchBend { value, .. } => {
                         self.pitch_bend =
@@ -8612,7 +8892,7 @@ impl BuiltinModule for OscillatorModule {
                     MidiEvent::ControlChange {
                         controller: 120 | 123,
                         ..
-                    } => self.all_notes_off(),
+                    } => self.panic_all_notes_off(),
                     _ => {}
                 }
                 event_index += 1;
@@ -8622,17 +8902,53 @@ impl BuiltinModule for OscillatorModule {
             } else {
                 self.current_semis = self.target_semis;
             }
-            let gate_coeff = if self.gate_target > self.gate {
-                attack_coeff
-            } else {
-                release_coeff
-            };
-            self.gate += (self.gate_target - self.gate) * gate_coeff;
-            if self.gate_target <= 0.0 && self.gate < 0.00005 {
-                self.gate = 0.0;
+            match self.stage {
+                WavetableAmpStage::Attack => {
+                    if amp_runtime.digital {
+                        self.envelope += amp_runtime.attack_inc;
+                        if self.envelope >= 1.0 {
+                            self.envelope = 1.0;
+                            self.stage = WavetableAmpStage::Decay;
+                        }
+                    } else {
+                        self.envelope += (1.0 - self.envelope) * amp_runtime.attack_coeff;
+                        if self.envelope >= 0.998 {
+                            self.envelope = 1.0;
+                            self.stage = WavetableAmpStage::Decay;
+                        }
+                    }
+                }
+                WavetableAmpStage::Decay => {
+                    if amp_runtime.digital {
+                        self.envelope -= amp_runtime.decay_inc;
+                        if self.envelope <= amp_runtime.sustain {
+                            self.envelope = amp_runtime.sustain;
+                            self.stage = WavetableAmpStage::Sustain;
+                        }
+                    } else {
+                        self.envelope +=
+                            (amp_runtime.sustain - self.envelope) * amp_runtime.decay_coeff;
+                        if (self.envelope - amp_runtime.sustain).abs() <= 0.002 {
+                            self.envelope = amp_runtime.sustain;
+                            self.stage = WavetableAmpStage::Sustain;
+                        }
+                    }
+                }
+                WavetableAmpStage::Sustain => {
+                    self.envelope = amp_runtime.sustain;
+                }
+                WavetableAmpStage::Release => {
+                    if amp_runtime.digital {
+                        self.envelope -= self.release_step;
+                    } else {
+                        self.envelope *= amp_runtime.release_coeff;
+                    }
+                    if self.envelope <= 0.0005 {
+                        self.envelope = 0.0;
+                    }
+                }
             }
-            let semis = self.current_semis + self.pitch_bend * bend_range;
-            let base_freq = 440.0 * 2.0f32.powf(semis / 12.0);
+            let semis = self.current_semis + self.pitch_bend * bend_range + octave * 12.0;
             let modulator = match (mod_left, mod_right) {
                 (Some(l), Some(r)) => {
                     (l.get(sample).copied().unwrap_or(0.0)
@@ -8643,29 +8959,53 @@ impl BuiltinModule for OscillatorModule {
                 (None, Some(r)) => r.get(sample).copied().unwrap_or(0.0),
                 (None, None) => 0.0,
             };
-            let read_phase = if fm_mode == 0 {
-                self.phase + modulator * fm_depth * 2.0
-            } else {
-                self.phase
-            };
-            let value = oscillator_lookup(&self.table, waveform, read_phase);
-            let frequency = if fm_mode == 1 {
-                (base_freq * (1.0 + modulator * fm_depth * 4.0)).max(0.0)
-            } else {
-                base_freq
-            };
-            self.phase = (self.phase + (frequency / sample_rate).clamp(0.0, 0.49)).fract();
-            last_phase = self.phase;
-            last_frequency = frequency;
-            let amplitude = value * self.gate * self.velocity_gain * level;
+            let velocity_factor =
+                1.0 - velocity_amount + velocity_amount * self.velocity.clamp(0.0, 1.0);
+            let gain = self.envelope * velocity_factor * level * unison_gain * amp_runtime.gain;
+            let mut out_left = 0.0f32;
+            let mut out_right = 0.0f32;
+            for index in 0..unison {
+                let x = if unison > 1 {
+                    (index as f32 / (unison - 1) as f32) * 2.0 - 1.0
+                } else {
+                    0.0
+                };
+                let voice_semis = semis + x * detune;
+                let base_freq = 440.0 * 2.0f32.powf(voice_semis / 12.0);
+                let frequency = if fm_mode == 1 {
+                    (base_freq * (1.0 + modulator * fm_depth * 4.0)).max(0.0)
+                } else {
+                    base_freq
+                };
+                let offset = phase_offset + phase_spread * self.phase_seeds[index];
+                let read_phase = self.phases[index]
+                    + offset
+                    + if fm_mode == 0 {
+                        modulator * fm_depth * 2.0
+                    } else {
+                        0.0
+                    };
+                let value = oscillator_lookup(&self.table, waveform, read_phase);
+                self.phases[index] =
+                    (self.phases[index] + (frequency / sample_rate).clamp(0.0, 0.49)).fract();
+                if index == 0 {
+                    last_frequency = frequency;
+                }
+                let oscillator_pan = (pan + x * spread_x).clamp(-1.0, 1.0);
+                let angle = (oscillator_pan + 1.0) * std::f32::consts::FRAC_PI_4;
+                let amplitude = value * gain;
+                out_left += amplitude * angle.cos();
+                out_right += amplitude * angle.sin();
+            }
+            last_phase = (self.phases[0] + phase_offset).rem_euclid(1.0);
             if let Some(slot) = left.get_mut(sample) {
-                *slot = module_sanitize(amplitude * pan_left);
+                *slot = module_sanitize(out_left);
             }
             if let Some(slot) = right
                 .as_deref_mut()
                 .and_then(|buffer| buffer.get_mut(sample))
             {
-                *slot = module_sanitize(amplitude * pan_right);
+                *slot = module_sanitize(out_right);
             }
         }
         self.control.set_phase(last_phase);
@@ -8675,8 +9015,9 @@ impl BuiltinModule for OscillatorModule {
 
     fn all_notes_off(&mut self) {
         self.held_count = 0;
-        self.gate_target = 0.0;
-        self.gate = 0.0;
+        self.stage = WavetableAmpStage::Release;
+        self.release_step = 0.0;
+        self.envelope = 0.0;
     }
 }
 

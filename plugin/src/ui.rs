@@ -1862,12 +1862,17 @@ fn module_collapse_toggle_rect(node: &NodeStatus, rect: Rect) -> Option<Rect> {
     ))
 }
 
-/// Accent color of a Wavetable module: its saved theme color, or the default crimson accent.
-fn wavetable_theme_accent(control: &ModuleControl) -> Color32 {
+/// Accent color of a module: its saved theme color, or `default` when none is selected.
+fn module_theme_accent(control: &ModuleControl, default: Color32) -> Color32 {
     control
         .theme_color()
         .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-        .unwrap_or(WAVETABLE_COLOR)
+        .unwrap_or(default)
+}
+
+/// Accent color of a Wavetable module: its saved theme color, or the default crimson accent.
+fn wavetable_theme_accent(control: &ModuleControl) -> Color32 {
+    module_theme_accent(control, WAVETABLE_COLOR)
 }
 
 /// Brighter variant used for the selected Wavetable wireframe frame.
@@ -2596,31 +2601,86 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             }
         }
         ModuleKind::Oscillator => {
-            // Waveform dropdown, live waveform display, pitch/glide/bend/FM depth knobs then
-            // level/pan knobs and the PM/FM mode switch.
+            // Four-storey layout mirroring the Wavetable module: top row Pitch/Octave/Level/Pan,
+            // waveform selector and display, modulation row, Unison/Phase stage, Amplitude stage
+            // and theme color swatches.
+            let top_y = y0 + 40.0;
+            for (index, id) in [2u32, 9, 7, 8].into_iter().enumerate() {
+                let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
+                layout.knobs.push((id, knob(cx, top_y)));
+            }
             layout.choices.push((
                 1,
-                Rect::from_min_max(pos2(x0, y0), pos2(x0 + w, y0 + 24.0)),
+                Rect::from_min_max(pos2(x0, y0 + 96.0), pos2(x0 + w, y0 + 120.0)),
             ));
             layout.display = Some(Rect::from_min_max(
-                pos2(x0, y0 + 32.0),
-                pos2(x0 + w, y0 + 112.0),
+                pos2(x0, y0 + 128.0),
+                pos2(x0 + w, y0 + 208.0),
             ));
-            let first_row = y0 + 152.0;
-            for (index, id) in [2u32, 3, 4, 5].into_iter().enumerate() {
-                let cx = x0 + w * [0.14, 0.38, 0.62, 0.86][index];
-                layout.knobs.push((id, knob(cx, first_row)));
+            let mod_y = y0 + 260.0;
+            for (index, id) in [3u32, 4, 5].into_iter().enumerate() {
+                let cx = x0 + w * [0.12, 0.35, 0.58][index];
+                layout.knobs.push((id, knob(cx, mod_y)));
             }
-            let second_row = y0 + 222.0;
-            layout.knobs.push((7, knob(x0 + w * 0.17, second_row)));
-            layout.knobs.push((8, knob(x0 + w * 0.42, second_row)));
             layout.choices.push((
                 6,
                 Rect::from_min_max(
-                    pos2(x0 + w * 0.66, second_row - 12.0),
-                    pos2(x0 + w, second_row + 12.0),
+                    pos2(x0 + w * 0.70, mod_y - 12.0),
+                    pos2(x0 + w, mod_y + 12.0),
                 ),
             ));
+            let unison_y = y0 + 374.0;
+            for (index, id) in [10u32, 11, 12, 13].into_iter().enumerate() {
+                let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
+                layout.knobs.push((
+                    id,
+                    Rect::from_center_size(
+                        pos2(cx, unison_y),
+                        Vec2::splat(MODULE_WAVETABLE_BOTTOM_KNOB_SIZE),
+                    ),
+                ));
+            }
+            let amp_top = y0 + 448.0;
+            layout.wavetable_amp_digital = Some(Rect::from_min_max(
+                pos2(x0 + w - 52.0, amp_top),
+                pos2(x0 + w - 28.0, amp_top + 20.0),
+            ));
+            layout.wavetable_amp_analog = Some(Rect::from_min_max(
+                pos2(x0 + w - 24.0, amp_top),
+                pos2(x0 + w, amp_top + 20.0),
+            ));
+            layout.wavetable_amp_graph = Some(Rect::from_min_max(
+                pos2(x0 + 2.0, amp_top + 28.0),
+                pos2(x0 + w * 0.64, amp_top + 88.0),
+            ));
+            let slider_top = amp_top + 100.0;
+            let slider_bottom = slider_top + 98.0;
+            let value_top = slider_bottom + 19.0;
+            for (index, id) in [14u32, 15, 16, 17, 18, 19].into_iter().enumerate() {
+                let cx = x0 + w * ((index as f32 + 0.5) / 6.0);
+                layout.wavetable_amp_sliders.push((
+                    id,
+                    Rect::from_min_max(
+                        pos2(cx - 14.0, slider_top),
+                        pos2(cx + 14.0, slider_bottom),
+                    ),
+                ));
+                layout.wavetable_amp_values.push((
+                    id,
+                    Rect::from_min_max(
+                        pos2(cx - 27.5, value_top),
+                        pos2(cx + 27.5, value_top + 24.0),
+                    ),
+                ));
+            }
+            let swatch_y = amp_top + 266.0;
+            for (index, color) in MACRO_COLOR_PALETTE.iter().enumerate() {
+                let cx = x0 + w * ((index as f32 + 0.5) / MACRO_COLOR_PALETTE.len() as f32);
+                layout.wavetable_color_swatches.push((
+                    *color,
+                    Rect::from_center_size(pos2(cx, swatch_y), Vec2::splat(24.0)),
+                ));
+            }
         }
         ModuleKind::Sampler => {
             // Load/record buttons, waveform display with markers, play/voice/direction/sample
@@ -4798,59 +4858,27 @@ const FILTER_UI_PHASER: usize = 13;
 const FILTER_UI_SPECTRAL: usize = 14;
 const FILTER_UI_TYPE_COUNT: usize = 15;
 
-/// Paints the Wavetable generator section headers (Pitch / Level / Pan, Unison / Phase),
-/// separators and knob label/value pairs.
+/// Paints the themed knob label/value pairs of a built-in module.
 #[allow(clippy::too_many_arguments)]
-fn paint_wavetable_module_labels(
+fn paint_themed_module_knob_labels(
     painter: &egui::Painter,
     origin: Pos2,
     view: CanvasView,
     zoom: f32,
+    kind: ModuleKind,
     control: &ModuleControl,
-    content: Rect,
     layout: &ModuleControlLayout,
+    accent: Color32,
+    large_ids: &[ParamId],
 ) {
-    let x0 = content.min.x;
-    let y0 = content.min.y;
-    let w = content.width();
-    let accent = wavetable_theme_accent(control);
-    let header_font = FontId::proportional((9.0 * zoom).max(1.0));
-    let sections = [
-        (x0 + w * 0.255, y0 + 8.0, tr("PITCH", "HAUTEUR")),
-        (x0 + w * 0.64, y0 + 8.0, "LEVEL"),
-        (x0 + w * 0.85, y0 + 8.0, "PAN"),
-        (x0 + w * 0.255, y0 + 406.0, "UNISON"),
-        (x0 + w * 0.745, y0 + 406.0, "PHASE"),
-    ];
-    for (x, y, label) in sections {
-        painter.text(
-            to_screen(origin, view, pos2(x, y)),
-            Align2::CENTER_CENTER,
-            label,
-            header_font.clone(),
-            accent,
-        );
-    }
-    for offset in [88.0, 392.0, 518.0, 770.0] {
-        let y = y0 + offset;
-        painter.line_segment(
-            [
-                to_screen(origin, view, pos2(x0 + 2.0, y)),
-                to_screen(origin, view, pos2(x0 + w - 2.0, y)),
-            ],
-            Stroke::new(1.0_f32, BORDER_DIM),
-        );
-    }
     for (id, knob_canvas) in &layout.knobs {
-        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Wavetable, *id) else {
+        let Some(descriptor) = module_parameter_descriptor(kind, *id) else {
             continue;
         };
         let label_rect = rect_to_screen(origin, view, module_knob_label_rect(*knob_canvas));
         let value = control.parameter(*id);
-        // Bottom storey knobs (Voices/Detune/Phase/Spread) are larger with bigger label text;
-        // every editable numeric value uses the light-gray list text at the Body font size.
-        let bottom_storey = matches!(*id, 6..=9);
-        let (label_size, label_offset, value_offset) = if bottom_storey {
+        let large = large_ids.contains(id);
+        let (label_size, label_offset, value_offset) = if large {
             (9.5_f32, 6.5_f32, 19.0_f32)
         } else {
             (8.5_f32, 5.5_f32, 18.0_f32)
@@ -4876,32 +4904,46 @@ fn paint_wavetable_module_labels(
             TEXT_COLOR,
         );
     }
+}
 
-    // Fourth storey: Amplitude graph, headers and slider labels, all in the Wavetable color.
-    // "Amplitude" shares the same left edge as the WT Pos label above it.
+/// Paints the Amplitude stage (header, envelope graph, AMP caption and slider labels) shared by
+/// the Wavetable and Oscillator modules. Slider ids come from the layout; `mode_id` selects the
+/// Analog/Digital envelope mode parameter.
+#[allow(clippy::too_many_arguments)]
+fn paint_amplitude_stage(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    content: Rect,
+    layout: &ModuleControlLayout,
+    accent: Color32,
+    mode_id: ParamId,
+) {
+    let x0 = content.min.x;
     let amp_header_font = FontId::proportional((10.5 * zoom).max(1.0));
-    painter.text(
-        to_screen(origin, view, pos2(x0, y0 + 532.0)),
-        Align2::LEFT_CENTER,
-        "Amplitude",
-        amp_header_font.clone(),
-        accent,
-    );
-    let amp_slider_center = |id: ParamId| -> Option<f32> {
+    if let Some(graph_canvas) = layout.wavetable_amp_graph {
+        painter.text(
+            to_screen(origin, view, pos2(x0, graph_canvas.min.y - 18.0)),
+            Align2::LEFT_CENTER,
+            "Amplitude",
+            amp_header_font.clone(),
+            accent,
+        );
+    }
+    let slider_rect = |index: usize| {
         layout
             .wavetable_amp_sliders
-            .iter()
-            .find(|(slider_id, _)| *slider_id == id)
-            .map(|(_, rect)| rect.center().x)
+            .get(index)
+            .map(|(_, rect)| *rect)
     };
-    if let (Some(vel_x), Some(gain_x)) =
-        (amp_slider_center(14), amp_slider_center(15))
-    {
+    if let (Some(vel), Some(gain)) = (slider_rect(4), slider_rect(5)) {
         painter.text(
             to_screen(
                 origin,
                 view,
-                pos2((vel_x + gain_x) * 0.5, y0 + 608.0),
+                pos2((vel.center().x + gain.center().x) * 0.5, vel.min.y - 14.0),
             ),
             Align2::CENTER_CENTER,
             "AMP",
@@ -4930,17 +4972,24 @@ fn paint_wavetable_module_labels(
         }
         // Normalized A/D/R values give log-compressed time widths; sustain has a fixed hold
         // segment so all stages remain readable.
-        let a = (control.parameter(10).clamp(0.0, 1.0) * 0.75 + 0.08).max(0.04);
-        let d = (control.parameter(11).clamp(0.0, 1.0) * 0.75 + 0.08).max(0.04);
-        let s = control.parameter(12).clamp(0.0, 1.0);
-        let r = (control.parameter(13).clamp(0.0, 1.0) * 0.75 + 0.08).max(0.04);
+        let param_at = |index: usize| -> f32 {
+            layout
+                .wavetable_amp_sliders
+                .get(index)
+                .map(|(id, _)| control.parameter(*id).clamp(0.0, 1.0))
+                .unwrap_or(0.0)
+        };
+        let a = (param_at(0) * 0.75 + 0.08).max(0.04);
+        let d = (param_at(1) * 0.75 + 0.08).max(0.04);
+        let s = param_at(2);
+        let r = (param_at(3) * 0.75 + 0.08).max(0.04);
         let hold = 0.75f32;
         let total = a + d + hold + r;
         let usable_w = (graph.width() - 4.0).max(1.0);
         let usable_h = (graph.height() - 6.0).max(1.0);
         let left = graph.min.x + 2.0;
         let bottom = graph.max.y - 3.0;
-        let digital = control.parameter(16) >= 0.5;
+        let digital = control.parameter(mode_id) >= 0.5;
         let x_of = |stage_x: f32| left + usable_w * (stage_x / total);
         let y_of = |level: f32| bottom - level.clamp(0.0, 1.0) * usable_h;
         let mut points = Vec::with_capacity(4 * 13 + 2);
@@ -5019,25 +5068,157 @@ fn paint_wavetable_module_labels(
             ),
         ));
     }
-    for (id, rect_canvas) in &layout.wavetable_amp_sliders {
-        let label = match *id {
-            10 => "A",
-            11 => "D",
-            12 => "S",
-            13 => "R",
-            14 => "Vel",
-            15 => "Gain",
-            _ => continue,
+    let labels = ["A", "D", "S", "R", "Vel", "Gain"];
+    for (index, (_, rect_canvas)) in layout.wavetable_amp_sliders.iter().enumerate() {
+        let Some(label) = labels.get(index) else {
+            continue;
         };
         let rect = rect_to_screen(origin, view, *rect_canvas);
         painter.text(
             pos2(rect.center().x, rect.max.y + 11.0 * zoom),
             Align2::CENTER_CENTER,
-            label,
+            *label,
             FontId::proportional((9.5 * zoom).max(1.0)),
             accent,
         );
     }
+}
+
+/// Paints the Wavetable generator section headers (Pitch / Level / Pan, Unison / Phase),
+/// separators and knob label/value pairs.
+#[allow(clippy::too_many_arguments)]
+fn paint_wavetable_module_labels(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    content: Rect,
+    layout: &ModuleControlLayout,
+) {
+    let x0 = content.min.x;
+    let y0 = content.min.y;
+    let w = content.width();
+    let accent = wavetable_theme_accent(control);
+    let header_font = FontId::proportional((9.0 * zoom).max(1.0));
+    let sections = [
+        (x0 + w * 0.255, y0 + 8.0, tr("PITCH", "HAUTEUR")),
+        (x0 + w * 0.64, y0 + 8.0, "LEVEL"),
+        (x0 + w * 0.85, y0 + 8.0, "PAN"),
+        (x0 + w * 0.255, y0 + 406.0, "UNISON"),
+        (x0 + w * 0.745, y0 + 406.0, "PHASE"),
+    ];
+    for (x, y, label) in sections {
+        painter.text(
+            to_screen(origin, view, pos2(x, y)),
+            Align2::CENTER_CENTER,
+            label,
+            header_font.clone(),
+            accent,
+        );
+    }
+    for offset in [88.0, 392.0, 518.0, 770.0] {
+        let y = y0 + offset;
+        painter.line_segment(
+            [
+                to_screen(origin, view, pos2(x0 + 2.0, y)),
+                to_screen(origin, view, pos2(x0 + w - 2.0, y)),
+            ],
+            Stroke::new(1.0_f32, BORDER_DIM),
+        );
+    }
+    // Bottom storey knobs (Voices/Detune/Phase/Spread) are larger with bigger label text;
+    // every editable numeric value uses the light-gray list text at the Body font size.
+    paint_themed_module_knob_labels(
+        painter,
+        origin,
+        view,
+        zoom,
+        ModuleKind::Wavetable,
+        control,
+        layout,
+        accent,
+        &[6, 7, 8, 9],
+    );
+    // Fourth storey: Amplitude graph, headers and slider labels, all in the Wavetable color.
+    paint_amplitude_stage(
+        painter,
+        origin,
+        view,
+        zoom,
+        control,
+        content,
+        layout,
+        accent,
+        16,
+    );
+}
+
+/// Paints the Oscillator module section headers (Pitch / Octave / Level / Pan, Unison / Phase),
+/// separators, themed knob labels and the shared Amplitude stage.
+#[allow(clippy::too_many_arguments)]
+fn paint_oscillator_module_labels(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    content: Rect,
+    layout: &ModuleControlLayout,
+) {
+    let x0 = content.min.x;
+    let y0 = content.min.y;
+    let w = content.width();
+    let accent = module_theme_accent(control, OSCILLATOR_COLOR);
+    let header_font = FontId::proportional((9.0 * zoom).max(1.0));
+    let sections = [
+        (x0 + w * 0.255, y0 + 8.0, tr("PITCH", "HAUTEUR")),
+        (x0 + w * 0.64, y0 + 8.0, "LEVEL"),
+        (x0 + w * 0.85, y0 + 8.0, "PAN"),
+        (x0 + w * 0.255, y0 + 326.0, "UNISON"),
+        (x0 + w * 0.745, y0 + 326.0, "PHASE"),
+    ];
+    for (x, y, label) in sections {
+        painter.text(
+            to_screen(origin, view, pos2(x, y)),
+            Align2::CENTER_CENTER,
+            label,
+            header_font.clone(),
+            accent,
+        );
+    }
+    for offset in [88.0, 216.0, 312.0, 438.0] {
+        let y = y0 + offset;
+        painter.line_segment(
+            [
+                to_screen(origin, view, pos2(x0 + 2.0, y)),
+                to_screen(origin, view, pos2(x0 + w - 2.0, y)),
+            ],
+            Stroke::new(1.0_f32, BORDER_DIM),
+        );
+    }
+    paint_themed_module_knob_labels(
+        painter,
+        origin,
+        view,
+        zoom,
+        ModuleKind::Oscillator,
+        control,
+        layout,
+        accent,
+        &[10, 11, 12, 13],
+    );
+    paint_amplitude_stage(
+        painter,
+        origin,
+        view,
+        zoom,
+        control,
+        content,
+        layout,
+        accent,
+        20,
+    );
 }
 
 /// Perspective style of one wavetable frame at `depth` (`0` = first frame, `1` = last frame).
@@ -6724,8 +6905,8 @@ fn paint_node(
                 return;
             };
             let module_layout = module_control_layout(kind, content_canvas);
-            let accent = if kind == ModuleKind::Wavetable {
-                wavetable_theme_accent(control)
+            let accent = if matches!(kind, ModuleKind::Wavetable | ModuleKind::Oscillator) {
+                module_theme_accent(control, module_color(kind))
             } else {
                 module_color(kind)
             };
@@ -6767,6 +6948,16 @@ fn paint_node(
                 );
             } else if kind == ModuleKind::Wavetable {
                 paint_wavetable_module_labels(
+                    &label_painter,
+                    origin,
+                    view,
+                    zoom,
+                    control,
+                    content_canvas,
+                    &module_layout,
+                );
+            } else if kind == ModuleKind::Oscillator {
+                paint_oscillator_module_labels(
                     &label_painter,
                     origin,
                     view,
@@ -10509,11 +10700,14 @@ fn wavetable_amp_slider_track(rect: Rect) -> (Rect, f32) {
 /// Draws the Wavetable fourth storey (amplitude/VCA): the D/A envelope mode buttons and the
 /// vertical A, D, S, R, Vel and Gain sliders, all in the Wavetable color.
 #[allow(clippy::too_many_arguments)]
-fn draw_wavetable_amplitude_controls(
+fn draw_amplitude_stage_controls(
     ui: &mut Ui,
     graph: &GraphInfo,
     shared: &Arc<SlotShared>,
     node: &NodeStatus,
+    kind: ModuleKind,
+    mode_id: ParamId,
+    accent: Color32,
     control: &ModuleControl,
     layout: &ModuleControlLayout,
     origin: Pos2,
@@ -10522,8 +10716,7 @@ fn draw_wavetable_amplitude_controls(
     state: &mut UiState,
     host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
 ) {
-    let accent = wavetable_theme_accent(control);
-    let digitizer = control.parameter(16) >= 0.5;
+    let digitizer = control.parameter(mode_id) >= 0.5;
     for (digital, rect_canvas, label, tooltip) in [
         (
             true,
@@ -10553,7 +10746,7 @@ fn draw_wavetable_amplitude_controls(
         }
         let response = ui.interact(
             screen,
-            Id::new(("together_wavetable_amp_mode", node.id, label)),
+            Id::new(("together_module_amp_mode", node.id, kind.id(), label)),
             if pointer_over_overlay {
                 Sense::hover()
             } else {
@@ -10593,13 +10786,13 @@ fn draw_wavetable_amplitude_controls(
             FontId::proportional((11.0 * view.zoom).max(1.0)),
             text_color,
         );
-        let modulation = module_parameter_modulation(graph, node.id, 16);
+        let modulation = module_parameter_modulation(graph, node.id, mode_id);
         paint_module_modulation_overlay(painter, screen, &modulation, false);
         let clicked = !pointer_over_overlay && response.clicked();
         let _ = response.on_hover_text(tooltip);
         if clicked {
             let value = if digital { 1.0 } else { 0.0 };
-            if (control.parameter(16) - value).abs() > f32::EPSILON {
+            if (control.parameter(mode_id) - value).abs() > f32::EPSILON {
                 commit_module_parameter_edit(
                     graph,
                     shared,
@@ -10607,7 +10800,7 @@ fn draw_wavetable_amplitude_controls(
                     control,
                     state,
                     host_sync,
-                    16,
+                    mode_id,
                     value,
                 );
             }
@@ -10616,7 +10809,7 @@ fn draw_wavetable_amplitude_controls(
 
     for (id, rect_canvas) in &layout.wavetable_amp_sliders {
         let id = *id;
-        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Wavetable, id) else {
+        let Some(descriptor) = module_parameter_descriptor(kind, id) else {
             continue;
         };
         let screen = rect_to_screen(origin, view, *rect_canvas);
@@ -10625,7 +10818,7 @@ fn draw_wavetable_amplitude_controls(
         }
         let current = control.parameter(id).clamp(0.0, 1.0);
         let modulation = module_parameter_modulation(graph, node.id, id);
-        let interaction_id = Id::new(("together_wavetable_amp_slider", node.id, id));
+        let interaction_id = Id::new(("together_module_amp_slider", node.id, kind.id(), id));
         let (track, knob_height) = wavetable_amp_slider_track(screen);
         let response = ui.interact(
             screen,
@@ -10759,7 +10952,7 @@ fn draw_wavetable_amplitude_controls(
     // keyboard, double click to restore the default.
     for (id, rect_canvas) in &layout.wavetable_amp_values {
         let id = *id;
-        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Wavetable, id) else {
+        let Some(descriptor) = module_parameter_descriptor(kind, id) else {
             continue;
         };
         let screen = rect_to_screen(origin, view, *rect_canvas);
@@ -10770,7 +10963,7 @@ fn draw_wavetable_amplitude_controls(
         let value_text = descriptor.display(current);
         let modulation = module_parameter_modulation(graph, node.id, id);
         let editing = module_value_edit_matches(state, node.id, id);
-        let interaction_id = Id::new(("together_wavetable_amp_value", node.id, id));
+        let interaction_id = Id::new(("together_module_amp_value", node.id, kind.id(), id));
         let mut clicked = false;
         let mut double_clicked = false;
         let mut hovered = false;
@@ -10874,11 +11067,11 @@ fn draw_wavetable_amplitude_controls(
     }
 }
 
-/// Draws the Wavetable module theme color swatches (macro color palette) in the bottom row.
+/// Draws a module's theme color swatches (macro color palette) in its bottom row.
 /// Clicking a swatch applies that color to the whole module and persists it with the patch;
-/// clicking the selected swatch again restores the default crimson accent.
+/// clicking the selected swatch again restores the default module accent.
 #[allow(clippy::too_many_arguments)]
-fn draw_wavetable_theme_swatches(
+fn draw_module_theme_swatches(
     ui: &mut Ui,
     shared: &Arc<SlotShared>,
     node: &NodeStatus,
@@ -10896,7 +11089,7 @@ fn draw_wavetable_theme_swatches(
         }
         let response = ui.interact(
             screen,
-            Id::new(("together_wavetable_theme_swatch", node.id, index)),
+            Id::new(("together_module_theme_swatch", node.id, index)),
             if pointer_over_overlay {
                 Sense::hover()
             } else {
@@ -10962,8 +11155,8 @@ fn draw_module_controls(
 ) {
     let content = module_content_rect(node, node_rect);
     let layout = module_control_layout(kind, content);
-    let accent = if kind == ModuleKind::Wavetable {
-        wavetable_theme_accent(control)
+    let accent = if matches!(kind, ModuleKind::Wavetable | ModuleKind::Oscillator) {
+        module_theme_accent(control, module_color(kind))
     } else {
         module_color(kind)
     };
@@ -11056,11 +11249,14 @@ fn draw_module_controls(
             pointer_over_overlay,
             state,
         );
-        draw_wavetable_amplitude_controls(
+        draw_amplitude_stage_controls(
             ui,
             graph,
             shared,
             node,
+            ModuleKind::Wavetable,
+            16,
+            accent,
             control,
             &layout,
             origin,
@@ -11069,7 +11265,7 @@ fn draw_module_controls(
             state,
             host_sync,
         );
-        draw_wavetable_theme_swatches(
+        draw_module_theme_swatches(
             ui,
             shared,
             node,
@@ -11178,6 +11374,34 @@ fn draw_module_controls(
                 }
             }
         }
+    }
+    if kind == ModuleKind::Oscillator {
+        draw_amplitude_stage_controls(
+            ui,
+            graph,
+            shared,
+            node,
+            ModuleKind::Oscillator,
+            20,
+            accent,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+        draw_module_theme_swatches(
+            ui,
+            shared,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+        );
     }
 
     for (id, knob_rect) in &layout.knobs {

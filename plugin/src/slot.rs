@@ -2340,7 +2340,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::MidiTransposeVelocity => (300.0, 238.0),
         ModuleKind::Arp => (584.0, 236.0),
         ModuleKind::Wavetable => (360.0, 900.0),
-        ModuleKind::Oscillator => (320.0, 380.0),
+        ModuleKind::Oscillator => (360.0, 860.0),
         ModuleKind::Sampler => (360.0, 640.0),
         ModuleKind::Granular => (360.0, 560.0),
     }
@@ -2557,8 +2557,8 @@ impl ModulePlan {
             }
         }
         state.channel_mask = saved.channel_mask;
-        if kind == ModuleKind::Wavetable {
-            if !saved.wavetable.trim().is_empty() {
+        if matches!(kind, ModuleKind::Wavetable | ModuleKind::Oscillator) {
+            if kind == ModuleKind::Wavetable && !saved.wavetable.trim().is_empty() {
                 state.wavetable = saved.wavetable.clone();
             }
             state.theme_color = saved.theme_color;
@@ -2641,7 +2641,7 @@ impl ModulePlan {
             } else {
                 String::new()
             },
-            theme_color: if self.kind == ModuleKind::Wavetable {
+            theme_color: if matches!(self.kind, ModuleKind::Wavetable | ModuleKind::Oscillator) {
                 state.theme_color
             } else {
                 None
