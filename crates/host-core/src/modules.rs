@@ -2799,6 +2799,77 @@ const FM_EG_MODE_LABELS: EnumLabels = EnumLabels {
     fr: &["Analogique", "Numérique"],
 };
 
+const FM_OPERATOR_WAVEFORM_LABELS: EnumLabels = EnumLabels {
+    en: &[
+        "Sine",
+        "Parabol",
+        "Triangle",
+        "Square",
+        "Sawtooth",
+        "Soft Square",
+        "Soft Tristate",
+        "Short Tristate",
+        "PWM Ramp Mod",
+        "1+3+5 Square",
+        "1+2+3 Saw",
+        "1+2",
+        "1+3",
+        "1+4",
+        "1+5",
+        "1+6",
+        "1+7",
+        "1+8",
+        "2nd Formant",
+        "3rd Formant",
+        "4th Formant",
+        "5th Formant",
+        "6th Formant",
+        "8th Formant",
+        "10th Formant",
+        "TX Wave 2",
+        "TX Wave 3",
+        "TX Wave 4",
+        "TX Wave 5",
+        "TX Wave 6",
+        "TX Wave 7",
+        "TX Wave 8",
+    ],
+    fr: &[
+        "Sinus",
+        "Parabole",
+        "Triangle",
+        "Carré",
+        "Dent de scie",
+        "Carré doux",
+        "Tristate doux",
+        "Tristate court",
+        "Rampe PWM mod.",
+        "Carré 1+3+5",
+        "Dent de scie 1+2+3",
+        "1+2",
+        "1+3",
+        "1+4",
+        "1+5",
+        "1+6",
+        "1+7",
+        "1+8",
+        "2e formant",
+        "3e formant",
+        "4e formant",
+        "5e formant",
+        "6e formant",
+        "8e formant",
+        "10e formant",
+        "Onde TX 2",
+        "Onde TX 3",
+        "Onde TX 4",
+        "Onde TX 5",
+        "Onde TX 6",
+        "Onde TX 7",
+        "Onde TX 8",
+    ],
+};
+
 /// Number of operators of the FM Synth module.
 pub const FM_OPERATOR_COUNT: usize = 4;
 /// Number of selectable FM algorithms.
@@ -2834,6 +2905,17 @@ pub const FM_OP_RELEASE: usize = 6;
 /// Parameter id of `offset` of `operator` (`0..4`).
 pub const fn fm_operator_parameter_id(operator: usize, offset: usize) -> ParamId {
     FM_OP_PARAM_BASE + operator as ParamId * FM_OP_PARAM_STRIDE + offset as ParamId
+}
+
+/// Number of selectable operator waveforms.
+pub const FM_WAVEFORM_COUNT: usize = 32;
+/// Number of samples in one precomputed operator waveform frame.
+pub const FM_WAVEFORM_SIZE: usize = 2048;
+/// First parameter id of the per-operator waveform selectors (OP1..OP4).
+pub const FM_WAVEFORM_PARAM_BASE: ParamId = 39;
+/// Parameter id of the waveform selector of `operator` (`0..4`).
+pub const fn fm_operator_waveform_id(operator: usize) -> ParamId {
+    FM_WAVEFORM_PARAM_BASE + operator as ParamId
 }
 
 /// Topology of one FM Synth algorithm. Operator indices are `0..=3` (OP1..OP4).
@@ -2909,7 +2991,7 @@ pub const FM_ALGORITHMS: [FmAlgorithm; FM_ALGORITHM_COUNT] = [
     },
 ];
 
-const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 38] = [
+const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 42] = [
     ModuleParamDescriptor {
         id: 1,
         key: "algorithm",
@@ -3479,6 +3561,66 @@ const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 38] = [
         max_plain: 10.0,
         scale: ModuleParamScale::Logarithmic,
         format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 39,
+        key: "op1_waveform",
+        title_en: "OP1 waveform",
+        title_fr: "Forme d'onde OP1",
+        short_title_en: "Wave",
+        short_title_fr: "Onde",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 31,
+        min_plain: 0.0,
+        max_plain: 31.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_OPERATOR_WAVEFORM_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 40,
+        key: "op2_waveform",
+        title_en: "OP2 waveform",
+        title_fr: "Forme d'onde OP2",
+        short_title_en: "Wave",
+        short_title_fr: "Onde",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 31,
+        min_plain: 0.0,
+        max_plain: 31.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_OPERATOR_WAVEFORM_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 41,
+        key: "op3_waveform",
+        title_en: "OP3 waveform",
+        title_fr: "Forme d'onde OP3",
+        short_title_en: "Wave",
+        short_title_fr: "Onde",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 31,
+        min_plain: 0.0,
+        max_plain: 31.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_OPERATOR_WAVEFORM_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 42,
+        key: "op4_waveform",
+        title_en: "OP4 waveform",
+        title_fr: "Forme d'onde OP4",
+        short_title_en: "Wave",
+        short_title_fr: "Onde",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 31,
+        min_plain: 0.0,
+        max_plain: 31.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_OPERATOR_WAVEFORM_LABELS),
     },
 ];
 
@@ -9740,12 +9882,188 @@ impl BuiltinModule for OscillatorModule {
 
 const FM_MAX_VOICES: usize = 16;
 
+/// Sums a list of `(harmonic, amplitude)` sine partials at `phase` (cycles).
+fn fm_harmonic_sum(phase: f32, harmonics: &[(u32, f32)]) -> f32 {
+    harmonics
+        .iter()
+        .map(|&(harmonic, amplitude)| {
+            (std::f32::consts::TAU * harmonic as f32 * phase).sin() * amplitude
+        })
+        .sum()
+}
+
+/// Raw (pre-normalization) sample of operator waveform `index` at `phase` (cycles).
+fn fm_operator_waveform_raw(index: usize, phase: f32) -> f32 {
+    let p = phase.rem_euclid(1.0);
+    let tau = std::f32::consts::TAU;
+    let fundamental = (tau * p).sin();
+    match index {
+        // Sine
+        0 => fundamental,
+        // Parabol: bipolar parabola, -1 at the edges and +1 at the center.
+        1 => 1.0 - 8.0 * (p - 0.5) * (p - 0.5),
+        // Triangle
+        2 => 1.0 - 4.0 * (p - 0.5).abs(),
+        // Square
+        3 => {
+            if p < 0.5 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+        // Sawtooth
+        4 => 2.0 * p - 1.0,
+        // Soft Square: rounded square.
+        5 => (3.0 * fundamental).tanh() / 3.0f32.tanh(),
+        // Soft Tristate: smoothed three-level waveform (+1, 0, -1, 0).
+        6 => {
+            if p < 1.0 / 3.0 {
+                1.0
+            } else if p < 0.5 {
+                0.0
+            } else if p < 5.0 / 6.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        // Short Tristate: same three-level shape with shorter pulses.
+        7 => {
+            if p < 0.125 {
+                1.0
+            } else if p < 0.5 {
+                0.0
+            } else if p < 0.625 {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        // PWM Ramp Mod: sawtooth whose phase is modulated by the fundamental.
+        8 => {
+            let shifted = (p + 0.18 * fundamental).rem_euclid(1.0);
+            2.0 * shifted - 1.0
+        }
+        // 1+3+5 Square: odd harmonics 1, 3 and 5.
+        9 => fm_harmonic_sum(p, &[(1, 1.0), (3, 1.0 / 3.0), (5, 1.0 / 5.0)]),
+        // 1+2+3 Saw: first three saw harmonics.
+        10 => fm_harmonic_sum(p, &[(1, 1.0), (2, 1.0 / 2.0), (3, 1.0 / 3.0)]),
+        // 1+2 .. 1+8: fundamental plus one upper harmonic.
+        11..=17 => {
+            let harmonic = (index - 9) as u32;
+            fm_harmonic_sum(p, &[(1, 1.0), (harmonic, 0.5)])
+        }
+        // 2nd .. 10th Formant: a three-partial bell around the formant harmonic.
+        18..=24 => {
+            const FORMANT_HARMONICS: [u32; 7] = [2, 3, 4, 5, 6, 8, 10];
+            let formant = FORMANT_HARMONICS[index - 18];
+            fm_harmonic_sum(
+                p,
+                &[
+                    (formant - 1, 0.35),
+                    (formant, 1.0),
+                    (formant + 1, 0.35),
+                ],
+            )
+        }
+        // TX Wave 2 .. 8: richer fixed harmonic recipes.
+        25..=31 => {
+            const TX_HARMONICS: [&[(u32, f32)]; 7] = [
+                &[(1, 1.0), (2, 0.5), (3, 0.25)],
+                &[(1, 1.0), (3, 0.5), (5, 0.25)],
+                &[(1, 1.0), (2, 0.5), (4, 0.25)],
+                &[(1, 1.0), (3, 0.5), (4, 0.25)],
+                &[(1, 1.0), (2, 0.5), (3, 0.33), (4, 0.25)],
+                &[(1, 1.0), (2, 0.6), (3, 0.4), (4, 0.3), (5, 0.2)],
+                &[(1, 1.0), (3, 0.6), (5, 0.4), (7, 0.3)],
+            ];
+            fm_harmonic_sum(p, TX_HARMONICS[index - 25])
+        }
+        _ => fundamental,
+    }
+}
+
+/// Circularly smooths one waveform frame with two Hann-window passes (loader thread only).
+fn fm_smooth_waveform(samples: &mut [f32]) {
+    let len = samples.len();
+    if len < 4 {
+        return;
+    }
+    let window = (len / 64).max(4).min(len);
+    let mut smoothed = vec![0.0f32; len];
+    for _ in 0..2 {
+        for (index, slot) in smoothed.iter_mut().enumerate() {
+            let mut sum = 0.0f32;
+            let mut weight_sum = 0.0f32;
+            for offset in 0..window {
+                let weight = 0.5
+                    - 0.5
+                        * (std::f32::consts::TAU * offset as f32 / (window - 1) as f32).cos();
+                let source = (index + offset + len - window / 2) % len;
+                sum += samples[source] * weight;
+                weight_sum += weight;
+            }
+            *slot = sum / weight_sum.max(1e-6);
+        }
+        samples.copy_from_slice(&smoothed);
+    }
+}
+
+/// Precomputes all operator waveforms as normalized, zero-mean wavetable frames. Runs on the
+/// loader thread when the module is created, never on the audio thread.
+fn build_fm_operator_waveforms() -> Vec<f32> {
+    let mut table = vec![0.0f32; FM_WAVEFORM_COUNT * FM_WAVEFORM_SIZE];
+    for waveform in 0..FM_WAVEFORM_COUNT {
+        let start = waveform * FM_WAVEFORM_SIZE;
+        let frame = &mut table[start..start + FM_WAVEFORM_SIZE];
+        for (index, sample) in frame.iter_mut().enumerate() {
+            let phase = index as f32 / FM_WAVEFORM_SIZE as f32;
+            *sample = fm_operator_waveform_raw(waveform, phase);
+        }
+        if matches!(waveform, 6 | 7) {
+            fm_smooth_waveform(frame);
+        }
+        let mean = frame.iter().copied().sum::<f32>() / FM_WAVEFORM_SIZE as f32;
+        for sample in frame.iter_mut() {
+            *sample -= mean;
+        }
+        let peak = frame
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        if peak > 1e-6 {
+            let scale = 1.0 / peak;
+            for sample in frame.iter_mut() {
+                *sample *= scale;
+            }
+        }
+    }
+    table
+}
+
+/// Reads one operator waveform with linear interpolation; `phase` is in cycles (wrapped).
+#[inline]
+fn fm_waveform_lookup(table: &[f32], waveform: usize, phase: f32) -> f32 {
+    let base = waveform.min(FM_WAVEFORM_COUNT - 1) * FM_WAVEFORM_SIZE;
+    let wrapped = phase - phase.floor();
+    let scaled = wrapped * FM_WAVEFORM_SIZE as f32;
+    let floor = scaled.floor();
+    let index0 = (floor as usize) % FM_WAVEFORM_SIZE;
+    let index1 = (index0 + 1) % FM_WAVEFORM_SIZE;
+    let mix = scaled - floor;
+    let a = table[base + index0];
+    let b = table[base + index1];
+    a + (b - a) * mix
+}
+
 /// Per-block operator configuration computed from the FM Synth parameters (no allocation or
 /// locks on the audio thread).
 #[derive(Clone, Copy)]
 struct FmOpRuntime {
     /// Frequency multiplier relative to the played note (ratio * fine tune).
     freq_ratio: f32,
+    /// Selected waveform index (`0..FM_WAVEFORM_COUNT`).
+    waveform: usize,
     /// Operator output / modulation depth (`0..=1`).
     level: f32,
     attack_inc: f32,
@@ -9789,6 +10107,8 @@ impl FmSynthVoice {
 
 struct FmSynthModule {
     control: Arc<ModuleControl>,
+    /// Precomputed, normalized operator waveform frames (read-only on the audio thread).
+    waveforms: Vec<f32>,
     sample_rate: f64,
     voices: [FmSynthVoice; FM_MAX_VOICES],
     next_age: u64,
@@ -9799,6 +10119,7 @@ impl FmSynthModule {
     fn new(control: Arc<ModuleControl>) -> Self {
         Self {
             control,
+            waveforms: build_fm_operator_waveforms(),
             sample_rate: 48_000.0,
             voices: [FmSynthVoice::SILENT; FM_MAX_VOICES],
             next_age: 1,
@@ -9954,8 +10275,10 @@ impl BuiltinModule for FmSynthModule {
             .normalized_to_plain(param(context.parameters, FM_PARAM_GAIN)) as f32;
         let digital = param(context.parameters, FM_PARAM_EG_MODE) >= 0.5;
 
+        let inv_tau = 1.0 / std::f32::consts::TAU;
         let mut runtime = [FmOpRuntime {
             freq_ratio: 1.0,
+            waveform: 0,
             level: 0.0,
             attack_inc: 1.0,
             decay_inc: 0.0,
@@ -9998,11 +10321,17 @@ impl BuiltinModule for FmSynthModule {
                 context.parameters,
                 fm_operator_parameter_id(op, FM_OP_RELEASE),
             )) as f32;
+            let waveform = discrete(
+                context.parameters,
+                fm_operator_waveform_id(op),
+                FM_WAVEFORM_COUNT,
+            );
             let attack_samples = (attack_seconds.max(0.001) * sample_rate).max(1.0);
             let decay_samples = (decay_seconds.max(0.001) * sample_rate).max(1.0);
             let release_samples = (release_seconds.max(0.001) * sample_rate).max(1.0);
             runtime[op] = FmOpRuntime {
                 freq_ratio: ratio * 2.0f32.powf(fine / 1200.0),
+                waveform,
                 level: op_level,
                 attack_inc: 1.0 / attack_samples,
                 decay_inc: (1.0 - sustain).max(0.0) / decay_samples,
@@ -10145,8 +10474,12 @@ impl BuiltinModule for FmSynthModule {
                     if op == FM_OPERATOR_COUNT - 1 {
                         phase_mod += feedback * voice.feedback_state;
                     }
-                    raw[op] =
-                        (std::f32::consts::TAU * voice.phases[op] + phase_mod).sin();
+                    let phase_cycles = voice.phases[op] + phase_mod * inv_tau;
+                    raw[op] = fm_waveform_lookup(
+                        &self.waveforms,
+                        runtime[op].waveform,
+                        phase_cycles,
+                    );
                     let phase_inc =
                         (base_freq * runtime[op].freq_ratio / sample_rate).clamp(0.0, 0.49);
                     voice.phases[op] = (voice.phases[op] + phase_inc).fract();
@@ -14502,7 +14835,7 @@ mod tests {
         assert_eq!(ports.midi_inputs, 1);
         assert_eq!(ports.midi_outputs, 0);
         let params = kind.parameters();
-        assert_eq!(params.len(), 38);
+        assert_eq!(params.len(), 42);
         assert!(params.len() <= MODULE_MAX_PARAMETERS);
         let state = ModuleState::default_for(kind);
         assert_eq!(state.params.len(), params.len());
@@ -14520,6 +14853,22 @@ mod tests {
                 module_parameter_descriptor(kind, fm_operator_parameter_id(op, FM_OP_RATIO))
                     .expect("ratio");
             assert_eq!(descriptor.display(descriptor.default_normalized), expected);
+        }
+        for op in 0..FM_OPERATOR_COUNT {
+            let descriptor =
+                module_parameter_descriptor(kind, fm_operator_waveform_id(op)).expect("waveform");
+            assert_eq!(descriptor.step_count, (FM_WAVEFORM_COUNT - 1) as i32);
+            assert_eq!(descriptor.display(descriptor.default_normalized), "Sine");
+            match descriptor.format {
+                ModuleParamFormat::Enum(labels) => {
+                    assert_eq!(labels.labels(Language::En).len(), FM_WAVEFORM_COUNT);
+                    assert_eq!(labels.labels(Language::Fr).len(), FM_WAVEFORM_COUNT);
+                    assert_eq!(labels.labels(Language::En)[1], "Parabol");
+                    assert_eq!(labels.labels(Language::En)[31], "TX Wave 8");
+                    assert_eq!(labels.labels(Language::Fr)[31], "Onde TX 8");
+                }
+                other => panic!("expected enum format, got {other:?}"),
+            }
         }
         for (index, algorithm) in FM_ALGORITHMS.iter().enumerate() {
             let mut seen = [false; FM_OPERATOR_COUNT];
@@ -14676,6 +15025,92 @@ mod tests {
         assert_eq!(
             control.parameter(FM_PARAM_LEVEL),
             control.state().parameter(FM_PARAM_LEVEL)
+        );
+    }
+
+    #[test]
+    fn fm_synth_operator_waveforms_are_audible_distinct_and_selectable() {
+        let state = ModuleState::default_for(ModuleKind::FmSynth);
+        let note = [vec![fm_note_on(0, 69, 1.0)]];
+        let mut rendered: Vec<Vec<f32>> = Vec::new();
+        for waveform in 0..FM_WAVEFORM_COUNT {
+            let mut params = state.params.clone();
+            params[FM_PARAM_FEEDBACK as usize - 1] = 0.0;
+            params[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+            params[fm_operator_parameter_id(0, FM_OP_LEVEL) as usize - 1] = 1.0;
+            for op in 1..FM_OPERATOR_COUNT {
+                params[fm_operator_parameter_id(op, FM_OP_LEVEL) as usize - 1] = 0.0;
+            }
+            params[fm_operator_waveform_id(0) as usize - 1] =
+                waveform as f32 / (FM_WAVEFORM_COUNT - 1) as f32;
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+            module.configure(48_000.0, 512).expect("configure");
+            let (left, right) = stereo_block(&mut *module, &params, &note, 2048);
+            let peak = peak_of(&left);
+            assert!(
+                peak > 0.05,
+                "waveform {waveform} must be audible (peak {peak})"
+            );
+            assert!(
+                peak < 1.5,
+                "waveform {waveform} must stay bounded (peak {peak})"
+            );
+            assert!(left.iter().all(|sample| sample.is_finite()));
+            assert!(right.iter().all(|sample| sample.is_finite()));
+            if waveform > 0 {
+                let diff = left
+                    .iter()
+                    .zip(rendered[0].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff > 1e-3,
+                    "waveform {waveform} must differ from sine (diff {diff})"
+                );
+            }
+            rendered.push(left);
+        }
+        for i in 0..rendered.len() {
+            for j in (i + 1)..rendered.len() {
+                let diff = rendered[i]
+                    .iter()
+                    .zip(rendered[j].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff > 1e-4,
+                    "waveforms {i} and {j} must differ (diff {diff})"
+                );
+            }
+        }
+        // A non-sine modulator waveform changes the FM sidebands of a sine carrier.
+        let mut base = state.params.clone();
+        base[FM_PARAM_FEEDBACK as usize - 1] = 0.0;
+        base[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+        base[fm_operator_parameter_id(0, FM_OP_LEVEL) as usize - 1] = 1.0;
+        base[fm_operator_parameter_id(1, FM_OP_LEVEL) as usize - 1] = 0.5;
+        base[fm_operator_parameter_id(2, FM_OP_LEVEL) as usize - 1] = 0.0;
+        base[fm_operator_parameter_id(3, FM_OP_LEVEL) as usize - 1] = 0.0;
+        let render_with_mod_wave = |waveform: usize| -> Vec<f32> {
+            let mut params = base.clone();
+            params[fm_operator_waveform_id(1) as usize - 1] =
+                waveform as f32 / (FM_WAVEFORM_COUNT - 1) as f32;
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+            module.configure(48_000.0, 512).expect("configure");
+            stereo_block(&mut *module, &params, &note, 2048).0
+        };
+        let sine_mod = render_with_mod_wave(0);
+        let square_mod = render_with_mod_wave(3);
+        let mod_diff = sine_mod
+            .iter()
+            .zip(square_mod.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            mod_diff > 1e-2,
+            "modulator waveform must change the FM output (diff {mod_diff})"
         );
     }
 

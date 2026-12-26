@@ -33,13 +33,14 @@ use host_core::macros::{
 use host_core::macros::{AftertouchState, MidiCcState};
 use host_core::modules::{
     aftertouch_source_id, aftertouch_source_is_poly, fm_operator_parameter_id,
-    is_aftertouch_source_id, is_midi_cc_source_id, is_modulator_source_id, lfo_polarity_output,
-    midi_cc_source_controller, midi_cc_source_id, module_parameter_descriptor,
-    modulator_source_id, modulator_source_node, ModuleControl, ModuleKind, ModuleParamDescriptor,
-    ModuleParamFormat, FM_ALGORITHMS, FM_ALGORITHM_COUNT, FM_OPERATOR_COUNT, FM_OP_ATTACK,
-    FM_OP_DECAY, FM_OP_FINE, FM_OP_LEVEL, FM_OP_RATIO, FM_OP_RELEASE, FM_OP_SUSTAIN,
-    FM_PARAM_ALGORITHM, FM_PARAM_EG_MODE, LFO_POLARITY_COUNT, MIDI_CC_COUNT,
-    MODULE_SEQUENCER_MAX_STEPS, MODULE_SPLITTER_RULE_COUNT,
+    fm_operator_waveform_id, is_aftertouch_source_id, is_midi_cc_source_id,
+    is_modulator_source_id, lfo_polarity_output, midi_cc_source_controller, midi_cc_source_id,
+    module_parameter_descriptor, modulator_source_id, modulator_source_node, ModuleControl,
+    ModuleKind, ModuleParamDescriptor, ModuleParamFormat, FM_ALGORITHMS, FM_ALGORITHM_COUNT,
+    FM_OPERATOR_COUNT, FM_OP_ATTACK, FM_OP_DECAY, FM_OP_FINE, FM_OP_LEVEL, FM_OP_RATIO,
+    FM_OP_RELEASE, FM_OP_SUSTAIN, FM_PARAM_ALGORITHM, FM_PARAM_EG_MODE,
+    LFO_POLARITY_COUNT, MIDI_CC_COUNT, MODULE_SEQUENCER_MAX_STEPS,
+    MODULE_SPLITTER_RULE_COUNT,
 };
 use host_core::ParamId;
 use nih_plug::prelude::ParamSetter;
@@ -2708,8 +2709,8 @@ fn module_control_layout_for(
         ModuleKind::FmSynth => {
             // Four-storey FM synthesizer layout: top row Pitch/Octave/Level/Pan, algorithm
             // selector + routing diagram, global modulation row (Bend/Feedback/Vel/Gain),
-            // operator tabs and selected operator controls (Ratio/Fine/Level + ADSR stage) and
-            // theme color swatches.
+            // operator tabs, selected operator waveform selector and controls
+            // (Ratio/Fine/Level + ADSR stage) and theme color swatches.
             let top_y = y0 + 40.0;
             for (index, id) in [2u32, 3, 4, 5].into_iter().enumerate() {
                 let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
@@ -2742,14 +2743,21 @@ fn module_control_layout_for(
                 ));
             }
             let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
-            let op_y = y0 + 396.0;
+            layout.choices.push((
+                fm_operator_waveform_id(op),
+                Rect::from_min_max(
+                    pos2(x0 + 44.0, y0 + 358.0),
+                    pos2(x0 + w, y0 + 382.0),
+                ),
+            ));
+            let op_y = y0 + 430.0;
             for (index, offset) in [FM_OP_RATIO, FM_OP_FINE, FM_OP_LEVEL].into_iter().enumerate() {
                 let cx = x0 + w * [0.18, 0.5, 0.82][index];
                 layout
                     .knobs
                     .push((fm_operator_parameter_id(op, offset), knob(cx, op_y)));
             }
-            let amp_top = y0 + 448.0;
+            let amp_top = y0 + 482.0;
             layout.wavetable_amp_digital = Some(Rect::from_min_max(
                 pos2(x0 + w - 52.0, amp_top),
                 pos2(x0 + w - 28.0, amp_top + 20.0),
@@ -3275,7 +3283,7 @@ fn module_parameter_uses_dropdown(kind: ModuleKind, id: ParamId) -> bool {
             | (ModuleKind::StepSequencer, 1 | 3)
             | (ModuleKind::Arp, 1..=5)
             | (ModuleKind::Oscillator, 1)
-            | (ModuleKind::FmSynth, 1)
+            | (ModuleKind::FmSynth, 1 | 39..=42)
             | (ModuleKind::Sampler, 1..=3)
             | (ModuleKind::Sampler, 16 | 18 | 19)
             | (ModuleKind::Granular, 17)
@@ -5551,6 +5559,13 @@ fn paint_fm_synth_module_labels(
         &[],
     );
     let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
+    painter.text(
+        to_screen(origin, view, pos2(x0 + 2.0, y0 + 370.0)),
+        Align2::LEFT_CENTER,
+        tr("Wave", "Onde"),
+        header_font.clone(),
+        accent,
+    );
     let header = format!("OP {} EG", op + 1);
     paint_amplitude_stage(
         painter,
@@ -32270,6 +32285,8 @@ mod tests {
             "OP4",
             "Ratio",
             "Fine",
+            "Wave",
+            "Sine",
             "OP 1 EG",
             "A",
             "D",
@@ -32308,6 +32325,27 @@ mod tests {
                 time + 0.05,
             );
         };
+        // The operator waveform dropdown offers the full waveform list and updates OP1.
+        let waveform_choice = layout
+            .choices
+            .iter()
+            .find(|(id, _)| *id == fm_operator_waveform_id(0))
+            .map(|(_, rect)| *rect)
+            .expect("OP1 waveform dropdown");
+        let waveform_screen = rect_to_screen(geometry.origin, geometry.view, waveform_choice);
+        click_at_pos(&mut state, waveform_screen.center(), 0.04);
+        let opened = frame(&mut state, Vec::new(), 0.10);
+        let triangle = rendered_text_center(&opened, "Triangle")
+            .expect("Triangle entry in the waveform dropdown");
+        click_at_pos(&mut state, triangle, 0.16);
+        let triangle_value = 2.0 / (host_core::modules::FM_WAVEFORM_COUNT - 1) as f32;
+        assert!(
+            wait_until(
+                || (control.parameter(fm_operator_waveform_id(0)) - triangle_value).abs() < 1e-4,
+                Duration::from_secs(5)
+            ),
+            "selecting Triangle must update the OP1 waveform parameter"
+        );
         // Clicking the OP2 tab switches the operator editor to OP2 (ratio 2.00x by default).
         let op2_tab = rect_to_screen(geometry.origin, geometry.view, layout.fm_operator_tabs[1].1);
         click_at_pos(&mut state, op2_tab.center(), 0.10);
