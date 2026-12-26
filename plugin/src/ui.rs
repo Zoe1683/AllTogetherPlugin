@@ -5153,45 +5153,6 @@ fn paint_module_display(
                 let value = lfo_polarity_output(polarity, wave, depth);
                 mid_y - (value - 0.5) * 2.0 * amplitude
             };
-            let left = display.min.x + 3.0;
-            let right = display.max.x - 3.0;
-            let usable = (right - left).max(1.0);
-            let x_of = |phase: f32| left + phase.clamp(0.0, 1.0) * usable;
-            for fraction in [0.25f32, 0.5, 0.75] {
-                let x = x_of(fraction);
-                clipped.line_segment(
-                    [
-                        pos2(x, display.min.y + 2.0),
-                        pos2(x, display.max.y - 2.0),
-                    ],
-                    Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(200, 200, 200, 24)),
-                );
-            }
-            let segments = 96usize;
-            let mut points = Vec::with_capacity(segments + 1);
-            for index in 0..=segments {
-                let phase = index as f32 / segments as f32;
-                points.push(pos2(x_of(phase), sample_at(phase)));
-            }
-            // Subtle translucent fill between the wave and the centre line.
-            let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
-            for pair in points.windows(2) {
-                let a = pair[0];
-                let b = pair[1];
-                clipped.add(Shape::convex_polygon(
-                    vec![a, b, pos2(b.x, mid_y), pos2(a.x, mid_y)],
-                    fill,
-                    Stroke::NONE,
-                ));
-            }
-            clipped.add(Shape::line(
-                points.clone(),
-                Stroke::new(
-                    (4.5 * zoom).clamp(2.5, 6.0),
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42),
-                ),
-            ));
-            clipped.add(Shape::line(points, wave_stroke));
             let phase = control.phase().clamp(0.0, 1.0);
             // Bouncing-ball playhead: a dot fixed at the horizontal centre moves vertically with
             // the LFO value and drags a gradient trail behind it. The trail covers a fixed span
