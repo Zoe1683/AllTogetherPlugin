@@ -163,9 +163,12 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
     `$XDG_DATA_HOME/clap`, `/usr/local/lib/vst3`, `/usr/local/lib/clap`, `/usr/lib/vst3`,
     `/usr/lib/clap` and `/usr/lib/x86_64-linux-gnu/vst3`;
   - plus folders added in the scan tab.
-- Scanning runs out of process, one plugin at a time, with a JSON cache. VST3 shell binaries that
-  export no plugin class at all (for example an installed Waves WaveShell version whose plugins
-  belong to another shell) are skipped silently instead of being reported as scan failures.
+- Scanning runs out of process, one plugin at a time, with a JSON cache. Each plugin gets a 60 s
+  timeout, and a timed-out plugin is retried once in a fresh process with twice that budget
+  (120 s), so slow-initializing modules (large binaries or plugins starting licensing services on
+  first load) are not recorded as false failures. VST3 shell binaries that export no plugin class
+  at all (for example an installed Waves WaveShell version whose plugins belong to another shell)
+  are skipped silently instead of being reported as scan failures.
 - **Linux platform notes**: the host plugin's own egui interface, VST3/CLAP hosting, audio/MIDI
   routing, parameters, state, automation and the standalone application work on Linux x86_64.
   Hosted plugin editor windows (`IPlugView`/`clap_plugin_gui`) and thumbnail capture are currently

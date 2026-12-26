@@ -31,7 +31,16 @@ pub const CACHE_FORMAT_VERSION: u32 = 1;
 /// Version of the JSON scan configuration format.
 pub const CONFIG_FORMAT_VERSION: u32 = 1;
 /// Maximum delay allowed for scanning one plugin in its child process.
-pub const DEFAULT_SCAN_TIMEOUT: Duration = Duration::from_secs(20);
+///
+/// Heavy modules (for example Native Instruments plugins whose binary is 100+ MB and that
+/// initialize licensing services on first load) can need more than the former 20 s limit on a
+/// cold cache, so the first attempt gets 60 s.
+pub const DEFAULT_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Multiplier applied to the timeout when the first scan attempt times out. The timed-out plugin is
+/// retried once in a fresh child process with this larger budget: the first attempt warms the OS
+/// file cache and any vendor service the plugin starts, so the retry usually finishes quickly.
+const TIMEOUT_RETRY_MULTIPLIER: u32 = 2;
 
 /// Windows `CREATE_NO_WINDOW` process creation flag, so scanning does not flash console windows.
 #[cfg(windows)]
@@ -227,6 +236,23 @@ pub enum ScanOneOutcome {
     Failed(String),
     /// The scan was cancelled by the caller before this plugin finished.
     Cancelled,
+}
+
+/// Internal outcome of one scan attempt, keeping timeouts distinct from other failures so the
+/// caller can retry them with a larger timeout.
+enum ScanAttempt {
+    Success(Vec<ScannedPlugin>),
+    Failed(String),
+    TimedOut(Duration),
+    Cancelled,
+}
+
+fn timeout_message(timeout: Duration) -> String {
+    tr_fmt!(
+        "timeout exceeded ({} s)",
+        "délai maximal dépassé ({} s)",
+        timeout.as_secs_f64()
+    )
 }
 
 fn appdata_root() -> PathBuf {
@@ -644,6 +670,20 @@ pub fn scan_plugin_process(
     timeout: Duration,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> ScanOneOutcome {
+    match scan_plugin_attempt(scanner_exe, plugin, timeout, cancel) {
+        ScanAttempt::Success(plugins) => ScanOneOutcome::Success(plugins),
+        ScanAttempt::Failed(reason) => ScanOneOutcome::Failed(reason),
+        ScanAttempt::TimedOut(timed_out) => ScanOneOutcome::Failed(timeout_message(timed_out)),
+        ScanAttempt::Cancelled => ScanOneOutcome::Cancelled,
+    }
+}
+
+fn scan_plugin_attempt(
+    scanner_exe: &Path,
+    plugin: &DiscoveredPlugin,
+    timeout: Duration,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> ScanAttempt {
     let (output_path, error_path) = scan_temp_paths();
     let _ = fs::remove_file(&output_path);
     let _ = fs::remove_file(&error_path);
@@ -673,7 +713,7 @@ pub fn scan_plugin_process(
         Err(err) => {
             let _ = fs::remove_file(&output_path);
             let _ = fs::remove_file(&error_path);
-            return ScanOneOutcome::Failed(tr_fmt!(
+            return ScanAttempt::Failed(tr_fmt!(
                 "could not start scanner binary '{}': {err}", "impossible de lancer le binaire de scan '{}' : {err}",
                 scanner_exe.display()
             ));
@@ -689,16 +729,13 @@ pub fn scan_plugin_process(
                     terminate_child(&mut child);
                     let _ = fs::remove_file(&output_path);
                     let _ = fs::remove_file(&error_path);
-                    return ScanOneOutcome::Cancelled;
+                    return ScanAttempt::Cancelled;
                 }
                 if started.elapsed() >= timeout {
                     terminate_child(&mut child);
                     let _ = fs::remove_file(&output_path);
                     let _ = fs::remove_file(&error_path);
-                    return ScanOneOutcome::Failed(tr_fmt!(
-                        "timeout exceeded ({} s)", "délai maximal dépassé ({} s)",
-                        timeout.as_secs_f64()
-                    ));
+                    return ScanAttempt::TimedOut(timeout);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -706,7 +743,7 @@ pub fn scan_plugin_process(
                 terminate_child(&mut child);
                 let _ = fs::remove_file(&output_path);
                 let _ = fs::remove_file(&error_path);
-                return ScanOneOutcome::Failed(host_core::tr_fmt!(
+                return ScanAttempt::Failed(host_core::tr_fmt!(
                     "error waiting for scan process: {err}",
                     "erreur en attendant le processus de scan : {err}"
                 ));
@@ -720,8 +757,8 @@ pub fn scan_plugin_process(
             Ok(bytes) => match serde_json::from_slice::<Vec<ScannedPlugin>>(&bytes) {
                 // A module exposing no plugin class (empty shell) contributes no cache entry
                 // instead of being reported as a scan failure.
-                Ok(plugins) => ScanOneOutcome::Success(plugins),
-                Err(err) => ScanOneOutcome::Failed(failure_with_stderr(
+                Ok(plugins) => ScanAttempt::Success(plugins),
+                Err(err) => ScanAttempt::Failed(failure_with_stderr(
                     host_core::tr_fmt!(
                         "unreadable scan output: {err}",
                         "sortie du scan illisible : {err}"
@@ -729,13 +766,13 @@ pub fn scan_plugin_process(
                     &stderr_text,
                 )),
             },
-            Err(err) => ScanOneOutcome::Failed(failure_with_stderr(
+            Err(err) => ScanAttempt::Failed(failure_with_stderr(
                 tr_fmt!("scan result not found: {err}", "résultat du scan introuvable : {err}"),
                 &stderr_text,
             )),
         }
     } else {
-        ScanOneOutcome::Failed(failure_with_stderr(
+        ScanAttempt::Failed(failure_with_stderr(
             tr_fmt!("scan process failed ({status})", "le processus de scan a échoué ({status})"),
             &stderr_text,
         ))
@@ -766,14 +803,27 @@ pub fn scan_plugins(
             break;
         }
         on_progress(index, total, plugin);
-        let batch: Vec<CacheEntry> = match scan_plugin_process(scanner_exe, plugin, timeout, cancel)
-        {
-            ScanOneOutcome::Success(scanned) => scanned
+        let attempt = scan_plugin_attempt(scanner_exe, plugin, timeout, cancel);
+        // Slow plugins (large binaries, licensing services starting on first load) can exceed the
+        // first budget on a cold cache; give a timed-out plugin one retry with a larger timeout
+        // instead of recording a false failure.
+        let attempt = match attempt {
+            ScanAttempt::TimedOut(_) if !cancel() => {
+                let retry_timeout = timeout.saturating_mul(TIMEOUT_RETRY_MULTIPLIER);
+                scan_plugin_attempt(scanner_exe, plugin, retry_timeout, cancel)
+            }
+            other => other,
+        };
+        let batch: Vec<CacheEntry> = match attempt {
+            ScanAttempt::Success(scanned) => scanned
                 .iter()
                 .map(|entry| CacheEntry::from_scanned(entry, &plugin.path))
                 .collect(),
-            ScanOneOutcome::Failed(reason) => vec![CacheEntry::failed(plugin, reason)],
-            ScanOneOutcome::Cancelled => break,
+            ScanAttempt::Failed(reason) => vec![CacheEntry::failed(plugin, reason)],
+            ScanAttempt::TimedOut(timed_out) => {
+                vec![CacheEntry::failed(plugin, timeout_message(timed_out))]
+            }
+            ScanAttempt::Cancelled => break,
         };
         if !batch.is_empty() {
             on_batch(&batch);

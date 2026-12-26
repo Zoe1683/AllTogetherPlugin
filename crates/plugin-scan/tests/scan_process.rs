@@ -147,6 +147,98 @@ fn main() {
     exe_path
 }
 
+/// Compiles a fake scanner executable that writes an empty plugin list (`[]`). It counts its
+/// invocations in `attempts.txt` and sleeps for `first_delay` only on the first run, so a retry
+/// after a timeout succeeds immediately.
+fn compile_retry_scanner_exe(tag: &str, first_delay: Duration) -> (PathBuf, PathBuf) {
+    let dir = temp_dir(tag);
+    let counter_path = dir.join("attempts.txt");
+    let counter_literal = format!("{:?}", counter_path.to_string_lossy());
+    let source_path = dir.join("retry_scanner.rs");
+    let source = format!(
+        r#"
+fn main() {{
+    let args: Vec<String> = std::env::args().collect();
+    let mut output = None;
+    let mut index = 1;
+    while index < args.len() {{
+        if args[index] == "--output" && index + 1 < args.len() {{
+            output = Some(args[index + 1].clone());
+            index += 2;
+        }} else {{
+            index += 1;
+        }}
+    }}
+    let path = output.expect("--output argument");
+    let counter_path = std::path::Path::new({counter_literal});
+    let count: u32 = std::fs::read_to_string(counter_path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0);
+    let count = count + 1;
+    std::fs::write(counter_path, count.to_string()).expect("write attempt counter");
+    if count == 1 {{
+        std::thread::sleep(std::time::Duration::from_millis({first_delay_ms}));
+    }}
+    std::fs::write(path, "[]").expect("write empty scan result");
+}}
+"#,
+        counter_literal = counter_literal,
+        first_delay_ms = first_delay.as_millis()
+    );
+    fs::write(&source_path, source).expect("write retry scanner source");
+    let exe_path = dir.join("retry_scanner.exe");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc)
+        .args(["--crate-type", "bin", "--edition=2021", "-O"])
+        .arg(&source_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("run rustc for retry scanner fixture");
+    assert!(
+        output.status.success(),
+        "rustc retry scanner fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (exe_path, counter_path)
+}
+
+#[test]
+fn timed_out_scan_is_retried_with_a_longer_timeout() {
+    let (scanner, counter_path) =
+        compile_retry_scanner_exe("retry_scanner", Duration::from_millis(1200));
+    let dir = temp_dir("retry_plugin");
+    let plugin_path = dir.join("Slow.vst3");
+    fs::write(&plugin_path, b"slow fixture").expect("write slow fixture");
+    let plugin = DiscoveredPlugin {
+        path: plugin_path,
+        format: PluginFormat::Vst3,
+    };
+    let timeout = Duration::from_millis(500);
+    let start = Instant::now();
+    let entries = scan_plugins(
+        &scanner,
+        std::slice::from_ref(&plugin),
+        timeout,
+        &no_cancel,
+        &mut |_, _, _| {},
+        &mut |_| {},
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        entries.is_empty(),
+        "the retry must succeed instead of recording a timeout: {entries:#?}"
+    );
+    let attempts = fs::read_to_string(&counter_path).expect("attempt counter");
+    assert_eq!(attempts.trim(), "2", "the plugin must be attempted twice");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "timeout + retry should stay prompt, took {elapsed:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn empty_plugin_shell_is_skipped_without_failed_entry() {
     let scanner = compile_empty_scanner_exe("empty_shell_scanner");
