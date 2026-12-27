@@ -11505,6 +11505,10 @@ fn draw_wavetable_selector_controls(
             } else if state.wavetable_dropdown_node == Some(node.id) {
                 state.wavetable_dropdown_node = None;
                 state.wavetable_expanded_folders.clear();
+                // Search and favorites filter are per-open-popup: never leak them to another
+                // wavetable selector (another FM operator or node) on the next open.
+                state.wavetable_search.clear();
+                state.wavetable_favorites_only = false;
             }
             let _ = response.on_hover_text(tr(
                 "Wavetable preset: click to choose, chevrons to step through the list",
@@ -12505,7 +12509,7 @@ fn draw_module_controls(
     host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
 ) {
     let content = module_content_rect(node, node_rect);
-    let fm_operator = if kind == ModuleKind::FmSynth {
+    let mut fm_operator = if kind == ModuleKind::FmSynth {
         state
             .canvas
             .fm_operators
@@ -12516,7 +12520,7 @@ fn draw_module_controls(
     } else {
         0
     };
-    let fm_wavetable = kind == ModuleKind::FmSynth
+    let mut fm_wavetable = kind == ModuleKind::FmSynth
         && control.parameter(fm_operator_mode_id(fm_operator)) >= 0.5;
     let mut layout = module_control_layout_for(kind, content, fm_operator, fm_wavetable);
     let accent = if matches!(
@@ -12539,7 +12543,8 @@ fn draw_module_controls(
             fm_operator,
         ) {
             state.canvas.fm_operators.insert(node.id, chosen);
-            let fm_wavetable = control.parameter(fm_operator_mode_id(chosen)) >= 0.5;
+            fm_operator = chosen;
+            fm_wavetable = control.parameter(fm_operator_mode_id(chosen)) >= 0.5;
             layout = module_control_layout_for(kind, content, chosen, fm_wavetable);
         }
     }
