@@ -23,7 +23,7 @@ pub const MODULE_SPLITTER_RULE_COUNT: usize = 4;
 /// Total MIDI output ports of the splitter: 4 rule outputs + 1 "reste" output.
 pub const MODULE_SPLITTER_OUTPUT_COUNT: usize = MODULE_SPLITTER_RULE_COUNT + 1;
 /// Maximum number of parameters on a built-in module (fixed on the stack in the audio path).
-pub const MODULE_MAX_PARAMETERS: usize = 64;
+pub const MODULE_MAX_PARAMETERS: usize = 67;
 /// Maximum number of programmable steps of the step-sequencer modulator.
 pub const MODULE_SEQUENCER_MAX_STEPS: usize = 64;
 /// Number of sample slots of the Sampler module (Round robin / Random).
@@ -2803,6 +2803,11 @@ const FM_EG_MODE_LABELS: EnumLabels = EnumLabels {
     fr: &["Analogique", "Numérique"],
 };
 
+const FM_OPERATOR_SOURCE_LABELS: EnumLabels = EnumLabels {
+    en: &["Analog", "Wavetable"],
+    fr: &["Analogique", "Wavetable"],
+};
+
 const FM_OPERATOR_WAVEFORM_LABELS: EnumLabels = EnumLabels {
     en: &[
         "Sine",
@@ -2950,6 +2955,18 @@ pub const fn fm_operator_out_id(operator: usize) -> ParamId {
 pub const fn fm_operator_enable_id(operator: usize) -> ParamId {
     FM_OPERATOR_ENABLE_BASE + operator as ParamId
 }
+/// First parameter id of the per-operator source mode toggles (`0` = Analog, `1` = Wavetable).
+pub const FM_OPERATOR_MODE_BASE: ParamId = 60;
+/// First parameter id of the per-operator wavetable position knobs (`0..=1`).
+pub const FM_OPERATOR_WT_POS_BASE: ParamId = 64;
+/// Source mode of `operator` (`0..4`): `0` = Analog waveforms, `1` = Wavetable.
+pub const fn fm_operator_mode_id(operator: usize) -> ParamId {
+    FM_OPERATOR_MODE_BASE + operator as ParamId
+}
+/// Wavetable frame position knob of `operator` (`0..4`).
+pub const fn fm_operator_wt_pos_id(operator: usize) -> ParamId {
+    FM_OPERATOR_WT_POS_BASE + operator as ParamId
+}
 
 /// Topology of one FM Synth algorithm. Operator indices are `0..=3` (OP1..OP4).
 #[derive(Debug, Clone, Copy)]
@@ -3053,7 +3070,7 @@ pub const FM_ALGORITHMS: [FmAlgorithm; FM_PRESET_ALGORITHM_COUNT] = [
     },
 ];
 
-const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 59] = [
+const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 67] = [
     ModuleParamDescriptor {
         id: 1,
         key: "algorithm",
@@ -3939,6 +3956,126 @@ const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 59] = [
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::OnOff,
     },
+    ModuleParamDescriptor {
+        id: 60,
+        key: "op1_source",
+        title_en: "OP1 source",
+        title_fr: "Source OP1",
+        short_title_en: "A/W",
+        short_title_fr: "A/W",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_OPERATOR_SOURCE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 61,
+        key: "op2_source",
+        title_en: "OP2 source",
+        title_fr: "Source OP2",
+        short_title_en: "A/W",
+        short_title_fr: "A/W",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_OPERATOR_SOURCE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 62,
+        key: "op3_source",
+        title_en: "OP3 source",
+        title_fr: "Source OP3",
+        short_title_en: "A/W",
+        short_title_fr: "A/W",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_OPERATOR_SOURCE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 63,
+        key: "op4_source",
+        title_en: "OP4 source",
+        title_fr: "Source OP4",
+        short_title_en: "A/W",
+        short_title_fr: "A/W",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FM_OPERATOR_SOURCE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 64,
+        key: "op1_wt_pos",
+        title_en: "OP1 WT Pos",
+        title_fr: "WT Pos OP1",
+        short_title_en: "WT Pos",
+        short_title_fr: "WT Pos",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 65,
+        key: "op2_wt_pos",
+        title_en: "OP2 WT Pos",
+        title_fr: "WT Pos OP2",
+        short_title_en: "WT Pos",
+        short_title_fr: "WT Pos",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 66,
+        key: "op3_wt_pos",
+        title_en: "OP3 WT Pos",
+        title_fr: "WT Pos OP3",
+        short_title_en: "WT Pos",
+        short_title_fr: "WT Pos",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 67,
+        key: "op4_wt_pos",
+        title_en: "OP4 WT Pos",
+        title_fr: "WT Pos OP4",
+        short_title_en: "WT Pos",
+        short_title_fr: "WT Pos",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
 ];
 
 const SAMPLER_PLAY_MODE_LABELS: EnumLabels = EnumLabels {
@@ -4810,6 +4947,9 @@ pub struct ModuleState {
     pub sequencer_steps: [f32; MODULE_SEQUENCER_MAX_STEPS],
     /// Wavetable key of the wavetable generator (relative built-in path or absolute user path).
     pub wavetable: String,
+    /// Per-operator wavetable keys of the FM Synth module (relative built-in path or absolute
+    /// user path). Empty for every other module kind.
+    pub fm_wavetables: [String; FM_OPERATOR_COUNT],
     /// Wavetable module theme color (RGB from the macro palette); `None` = default accent.
     pub theme_color: Option<[u8; 3]>,
     /// Sample file path of the Sampler / Granular modules (absolute path, empty = no sample).
@@ -4848,6 +4988,11 @@ impl ModuleState {
         } else {
             String::new()
         };
+        let fm_wavetables = if kind == ModuleKind::FmSynth {
+            std::array::from_fn(|_| wavetable::DEFAULT_WAVETABLE_KEY.to_string())
+        } else {
+            std::array::from_fn(|_| String::new())
+        };
         Self {
             kind,
             params,
@@ -4856,6 +5001,7 @@ impl ModuleState {
             splitter_rest_enabled: false,
             sequencer_steps,
             wavetable,
+            fm_wavetables,
             theme_color: None,
             sample: String::new(),
             samples: std::array::from_fn(|_| String::new()),
@@ -4890,6 +5036,17 @@ impl ModuleState {
             self.wavetable = wavetable::DEFAULT_WAVETABLE_KEY.to_string();
         } else if self.kind != ModuleKind::Wavetable {
             self.wavetable.clear();
+        }
+        if self.kind == ModuleKind::FmSynth {
+            for entry in &mut self.fm_wavetables {
+                if entry.trim().is_empty() {
+                    *entry = wavetable::DEFAULT_WAVETABLE_KEY.to_string();
+                }
+            }
+        } else {
+            for entry in &mut self.fm_wavetables {
+                entry.clear();
+            }
         }
         if !matches!(
             self.kind,
@@ -5030,10 +5187,14 @@ pub struct ModuleControl {
     sequencer_steps: [AtomicU32; MODULE_SEQUENCER_MAX_STEPS],
     /// Selected wavetable key for wavetable generator modules (loader/UI threads only).
     wavetable: Mutex<String>,
+    /// Per-operator wavetable keys of the FM Synth module (loader/UI threads only).
+    fm_wavetables: Mutex<[String; FM_OPERATOR_COUNT]>,
     /// Wavetable module theme color encoded as `THEME_COLOR_FLAG | 0xRRGGBB` (0 = default).
     theme_color: AtomicU32,
     /// Loaded wavetable shared with the UI 3D preview (module/loader/UI threads only).
     wavetable_preview: Mutex<Option<Arc<Wavetable>>>,
+    /// Loaded FM Synth operator wavetables shared with the UI frame preview (loader/UI only).
+    fm_wavetable_preview: Mutex<[Option<Arc<Wavetable>>; FM_OPERATOR_COUNT]>,
     /// Sample file paths for the 8 Sampler slots / Granular slot 1 (loader/UI threads only).
     sample_path: Mutex<[String; SAMPLER_SAMPLE_SLOTS]>,
     /// Loaded samples shared with the UI waveform preview (loader/UI threads only).
@@ -5109,8 +5270,10 @@ impl ModuleControl {
             splitter_rest_enabled: AtomicBool::new(state.splitter_rest_enabled),
             sequencer_steps,
             wavetable: Mutex::new(state.wavetable.clone()),
+            fm_wavetables: Mutex::new(state.fm_wavetables.clone()),
             theme_color: AtomicU32::new(encode_theme_color(state.theme_color)),
             wavetable_preview: Mutex::new(None),
+            fm_wavetable_preview: Mutex::new(std::array::from_fn(|_| None)),
             sample_path: Mutex::new(state.samples.clone()),
             sample_preview: Mutex::new(None),
             recorder: Mutex::new(None),
@@ -5270,6 +5433,14 @@ impl ModuleControl {
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
+    /// Selected wavetable keys of the FM Synth operators (UI/loader thread only).
+    pub fn fm_wavetable_paths(&self) -> [String; FM_OPERATOR_COUNT] {
+        self.fm_wavetables
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
     /// Loaded wavetable shared for the UI 3D preview, if the processor has loaded one.
     pub fn loaded_wavetable(&self) -> Option<Arc<Wavetable>> {
         self.wavetable_preview
@@ -5285,6 +5456,23 @@ impl ModuleControl {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = Some(table);
+    }
+
+    /// Loaded wavetable of FM Synth operator `operator` for the UI frame preview.
+    pub fn loaded_fm_wavetable(&self, operator: usize) -> Option<Arc<Wavetable>> {
+        self.fm_wavetable_preview
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(operator).cloned().flatten())
+    }
+
+    /// Stores the loaded FM Synth operator wavetables for the UI preview (loader thread only).
+    pub fn set_loaded_fm_wavetables(&self, tables: [Arc<Wavetable>; FM_OPERATOR_COUNT]) {
+        let mut guard = self
+            .fm_wavetable_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = std::array::from_fn(|index| Some(Arc::clone(&tables[index])));
     }
 
     /// All configured sample file paths (slot 1..8) of a Sampler / Granular module.
@@ -5444,6 +5632,7 @@ impl ModuleControl {
             splitter_rest_enabled,
             sequencer_steps,
             wavetable: self.wavetable_path(),
+            fm_wavetables: self.fm_wavetable_paths(),
             theme_color: self.theme_color(),
             sample: samples[0].clone(),
             samples,
@@ -5489,6 +5678,9 @@ impl ModuleControl {
         }
         if let Ok(mut wavetable) = self.wavetable.lock() {
             *wavetable = state.wavetable.clone();
+        }
+        if let Ok(mut fm_wavetables) = self.fm_wavetables.lock() {
+            *fm_wavetables = state.fm_wavetables.clone();
         }
         self.theme_color
             .store(encode_theme_color(state.theme_color), Ordering::Release);
@@ -10392,8 +10584,12 @@ fn fm_waveform_lookup(table: &[f32], waveform: usize, phase: f32) -> f32 {
 struct FmOpRuntime {
     /// Frequency multiplier relative to the played note (ratio * fine tune).
     freq_ratio: f32,
-    /// Selected waveform index (`0..FM_WAVEFORM_COUNT`).
+    /// Selected waveform index (`0..FM_WAVEFORM_COUNT`) used in Analog mode.
     waveform: usize,
+    /// True when the operator reads its wavetable instead of the Analog waveform table.
+    use_wavetable: bool,
+    /// Wavetable frame position (`0..=1`) used in Wavetable mode.
+    wt_position: f32,
     /// Whether the operator is active (disabled operators output and modulate nothing).
     enabled: bool,
     /// Operator output / modulation depth (`0..=1`).
@@ -10448,6 +10644,8 @@ struct FmSynthModule {
     control: Arc<ModuleControl>,
     /// Shared precomputed, normalized operator waveform frames (read-only on the audio thread).
     waveforms: &'static [f32],
+    /// Loaded per-operator wavetables read in Wavetable mode (immutable on the audio thread).
+    wavetables: [Arc<Wavetable>; FM_OPERATOR_COUNT],
     sample_rate: f64,
     voices: [FmSynthVoice; FM_MAX_VOICES],
     next_age: u64,
@@ -10456,9 +10654,20 @@ struct FmSynthModule {
 
 impl FmSynthModule {
     fn new(control: Arc<ModuleControl>) -> Self {
+        let wavetables = control.fm_wavetable_paths().map(|key| {
+            Arc::new(
+                wavetable::resolve_wavetable_path(&key)
+                    .and_then(|path| wavetable::load_wavetable(&path).ok())
+                    .unwrap_or_else(Wavetable::fallback_sine),
+            )
+        });
+        control.set_loaded_fm_wavetables(std::array::from_fn(|index| {
+            Arc::clone(&wavetables[index])
+        }));
         Self {
             control,
             waveforms: fm_operator_waveform_table(),
+            wavetables,
             sample_rate: 48_000.0,
             voices: [FmSynthVoice::SILENT; FM_MAX_VOICES],
             next_age: 1,
@@ -10704,6 +10913,8 @@ impl BuiltinModule for FmSynthModule {
         let mut runtime = [FmOpRuntime {
             freq_ratio: 1.0,
             waveform: 0,
+            use_wavetable: false,
+            wt_position: 0.0,
             enabled: true,
             level: 0.0,
             attack_inc: 1.0,
@@ -10752,6 +10963,8 @@ impl BuiltinModule for FmSynthModule {
                 fm_operator_waveform_id(op),
                 FM_WAVEFORM_COUNT,
             );
+            let use_wavetable = param(context.parameters, fm_operator_mode_id(op)) >= 0.5;
+            let wt_position = param(context.parameters, fm_operator_wt_pos_id(op));
             let enabled = param(context.parameters, fm_operator_enable_id(op)) >= 0.5;
             let attack_samples = (attack_seconds.max(0.001) * sample_rate).max(1.0);
             let decay_samples = (decay_seconds.max(0.001) * sample_rate).max(1.0);
@@ -10759,6 +10972,8 @@ impl BuiltinModule for FmSynthModule {
             runtime[op] = FmOpRuntime {
                 freq_ratio: ratio * 2.0f32.powf(fine / 1200.0),
                 waveform,
+                use_wavetable,
+                wt_position,
                 enabled,
                 level: op_level,
                 attack_inc: 1.0 / attack_samples,
@@ -10950,11 +11165,15 @@ impl BuiltinModule for FmSynthModule {
                         phase_mod += feedback * voice.feedback_state;
                     }
                     let phase_cycles = voice.phases[op] + phase_mod * inv_tau;
-                    raw[op] = fm_waveform_lookup(
-                        self.waveforms,
-                        runtime[op].waveform,
-                        phase_cycles,
-                    );
+                    raw[op] = if runtime[op].use_wavetable {
+                        self.wavetables[op].sample(phase_cycles, runtime[op].wt_position)
+                    } else {
+                        fm_waveform_lookup(
+                            self.waveforms,
+                            runtime[op].waveform,
+                            phase_cycles,
+                        )
+                    };
                     let phase_inc =
                         (base_freq * runtime[op].freq_ratio / sample_rate).clamp(0.0, 0.49);
                     voice.phases[op] = (voice.phases[op] + phase_inc).fract();
@@ -15319,7 +15538,7 @@ mod tests {
         assert_eq!(ports.midi_inputs, 1);
         assert_eq!(ports.midi_outputs, 0);
         let params = kind.parameters();
-        assert_eq!(params.len(), 59);
+        assert_eq!(params.len(), 67);
         assert!(params.len() <= MODULE_MAX_PARAMETERS);
         let state = ModuleState::default_for(kind);
         assert_eq!(state.params.len(), params.len());
@@ -15650,6 +15869,65 @@ mod tests {
         assert!(
             mod_diff > 1e-2,
             "modulator waveform must change the FM output (diff {mod_diff})"
+        );
+    }
+
+    #[test]
+    fn fm_synth_wavetable_mode_uses_operator_table_and_wt_position() {
+        let table_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("wavetables")
+            .join("Basic")
+            .join("Sine To Sawtooth HQ.wav");
+        let mut state = ModuleState::default_for(ModuleKind::FmSynth);
+        state.fm_wavetables[0] = table_path.to_string_lossy().into_owned();
+        let note = [vec![fm_note_on(0, 69, 1.0)]];
+        let render = |mode: f32, position: f32| -> (Vec<f32>, Arc<ModuleControl>) {
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut module = create_builtin_module(ModuleKind::FmSynth, Arc::clone(&control));
+            module.configure(48_000.0, 512).expect("configure");
+            let mut params = state.params.clone();
+            params[FM_PARAM_FEEDBACK as usize - 1] = 0.0;
+            params[FM_PARAM_VELOCITY as usize - 1] = 0.0;
+            params[fm_operator_parameter_id(0, FM_OP_LEVEL) as usize - 1] = 1.0;
+            for op in 1..FM_OPERATOR_COUNT {
+                params[fm_operator_parameter_id(op, FM_OP_LEVEL) as usize - 1] = 0.0;
+            }
+            params[fm_operator_mode_id(0) as usize - 1] = mode;
+            params[fm_operator_wt_pos_id(0) as usize - 1] = position;
+            let (left, _) = stereo_block(&mut *module, &params, &note, 4096);
+            (left, control)
+        };
+        let (analog, _) = render(0.0, 0.0);
+        let (wt_start, control) = render(1.0, 0.0);
+        assert!(
+            control.loaded_fm_wavetable(0).is_some(),
+            "wavetable mode must publish the loaded operator table"
+        );
+        let (wt_end, _) = render(1.0, 1.0);
+        assert!(analog.iter().all(|sample| sample.is_finite()));
+        assert!(wt_start.iter().all(|sample| sample.is_finite()));
+        assert!(peak_of(&wt_start) > 0.1, "wavetable mode must be audible");
+        assert!(peak_of(&wt_end) > 0.1, "wavetable end frame must be audible");
+        let position_diff = wt_start
+            .iter()
+            .zip(wt_end.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            position_diff > 1e-2,
+            "WT Pos must select a different frame (diff {position_diff})"
+        );
+        let analog_diff = analog
+            .iter()
+            .zip(wt_end.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            analog_diff > 1e-2,
+            "wavetable mode must replace the Analog waveform (diff {analog_diff})"
         );
     }
 

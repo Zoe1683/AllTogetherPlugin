@@ -33,8 +33,9 @@ use host_core::macros::{
 use host_core::macros::{AftertouchState, MidiCcState};
 use host_core::modules::{
     aftertouch_source_id, aftertouch_source_is_poly, fm_custom_order, fm_operator_edges_id,
-    fm_operator_enable_id, fm_operator_out_id, fm_operator_parameter_id,
-    fm_operator_waveform_id, fm_operator_waveform_sample, is_aftertouch_source_id,
+    fm_operator_enable_id, fm_operator_mode_id, fm_operator_out_id, fm_operator_parameter_id,
+    fm_operator_waveform_id, fm_operator_waveform_sample, fm_operator_wt_pos_id,
+    is_aftertouch_source_id,
     is_midi_cc_source_id, is_modulator_source_id, lfo_polarity_output, midi_cc_source_controller,
     midi_cc_source_id, module_parameter_descriptor, modulator_source_id, modulator_source_node,
     ModuleControl, ModuleKind, ModuleParamDescriptor, ModuleParamFormat, FM_ALGORITHMS,
@@ -2057,6 +2058,9 @@ struct ModuleControlLayout {
     wavetable_color_swatches: Vec<([u8; 3], Rect)>,
     /// Operator selector tabs (OP1..OP4) of the FM Synth module.
     fm_operator_tabs: Vec<(usize, Rect)>,
+    /// FM Synth selected-operator source toggle buttons ("A" and "W").
+    fm_mode_analog: Option<Rect>,
+    fm_mode_wavetable: Option<Rect>,
     /// FM Synth selected-operator waveform preview display.
     fm_waveform_display: Option<Rect>,
     /// FM Synth selected-operator envelope stage.
@@ -2163,15 +2167,17 @@ fn arp_knob_value_rect(knob: Rect) -> Rect {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout {
-    module_control_layout_for(kind, content, 0)
+    module_control_layout_for(kind, content, 0, false)
 }
 
-/// Layout of a module card; `fm_operator` selects the operator shown in the FM Synth editor
-/// (ignored by every other module kind).
+/// Layout of a module card; `fm_operator` selects the operator shown in the FM Synth editor and
+/// `fm_wavetable` selects its source (Analog waveform dropdown or Wavetable selector + WT Pos).
+/// Both are ignored by every other module kind.
 fn module_control_layout_for(
     kind: ModuleKind,
     content: Rect,
     fm_operator: usize,
+    fm_wavetable: bool,
 ) -> ModuleControlLayout {
     let x0 = content.min.x;
     let y0 = content.min.y;
@@ -2201,6 +2207,8 @@ fn module_control_layout_for(
         wavetable_amp_values: Vec::new(),
         wavetable_color_swatches: Vec::new(),
         fm_operator_tabs: Vec::new(),
+        fm_mode_analog: None,
+        fm_mode_wavetable: None,
         fm_waveform_display: None,
         fm_op_amp_graph: None,
         fm_op_amp_digital: None,
@@ -2793,13 +2801,40 @@ fn module_control_layout_for(
                 ));
             }
             let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
-            layout.choices.push((
-                fm_operator_waveform_id(op),
-                Rect::from_min_max(
-                    pos2(x0 + 44.0, y0 + 358.0),
-                    pos2(x0 + w - 70.0, y0 + 382.0),
-                ),
+            layout.fm_mode_analog = Some(Rect::from_min_max(
+                pos2(x0, y0 + 358.0),
+                pos2(x0 + 20.0, y0 + 382.0),
             ));
+            layout.fm_mode_wavetable = Some(Rect::from_min_max(
+                pos2(x0 + 22.0, y0 + 358.0),
+                pos2(x0 + 42.0, y0 + 382.0),
+            ));
+            if fm_wavetable {
+                layout.wavetable_prev = Some(Rect::from_min_max(
+                    pos2(x0 + 48.0, y0 + 358.0),
+                    pos2(x0 + 70.0, y0 + 382.0),
+                ));
+                layout.wavetable_select = Some(Rect::from_min_max(
+                    pos2(x0 + 72.0, y0 + 358.0),
+                    pos2(x0 + w - 96.0, y0 + 382.0),
+                ));
+                layout.wavetable_next = Some(Rect::from_min_max(
+                    pos2(x0 + w - 94.0, y0 + 358.0),
+                    pos2(x0 + w - 72.0, y0 + 382.0),
+                ));
+                layout.wavetable_folders = Some(Rect::from_min_max(
+                    pos2(x0 + w * 0.58, y0 + 386.0),
+                    pos2(x0 + w, y0 + 404.0),
+                ));
+            } else {
+                layout.choices.push((
+                    fm_operator_waveform_id(op),
+                    Rect::from_min_max(
+                        pos2(x0 + 48.0, y0 + 358.0),
+                        pos2(x0 + w - 70.0, y0 + 382.0),
+                    ),
+                ));
+            }
             layout.toggles.push((
                 fm_operator_enable_id(op),
                 Rect::from_min_max(
@@ -2807,16 +2842,40 @@ fn module_control_layout_for(
                     pos2(x0 + w, y0 + 382.0),
                 ),
             ));
-            layout.fm_waveform_display = Some(Rect::from_min_max(
-                pos2(x0, y0 + 390.0),
-                pos2(x0 + w, y0 + 446.0),
-            ));
+            layout.fm_waveform_display = Some(if fm_wavetable {
+                Rect::from_min_max(
+                    pos2(x0, y0 + 408.0),
+                    pos2(x0 + w, y0 + 456.0),
+                )
+            } else {
+                Rect::from_min_max(
+                    pos2(x0, y0 + 390.0),
+                    pos2(x0 + w, y0 + 446.0),
+                )
+            });
             let op_y = y0 + 488.0;
-            for (index, offset) in [FM_OP_RATIO, FM_OP_FINE, FM_OP_LEVEL].into_iter().enumerate() {
-                let cx = x0 + w * [0.18, 0.5, 0.82][index];
-                layout
-                    .knobs
-                    .push((fm_operator_parameter_id(op, offset), knob(cx, op_y)));
+            if fm_wavetable {
+                for (index, id) in [
+                    fm_operator_parameter_id(op, FM_OP_RATIO),
+                    fm_operator_parameter_id(op, FM_OP_FINE),
+                    fm_operator_parameter_id(op, FM_OP_LEVEL),
+                    fm_operator_wt_pos_id(op),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let cx = x0 + w * [0.13, 0.37, 0.61, 0.86][index];
+                    layout.knobs.push((id, knob(cx, op_y)));
+                }
+            } else {
+                for (index, offset) in
+                    [FM_OP_RATIO, FM_OP_FINE, FM_OP_LEVEL].into_iter().enumerate()
+                {
+                    let cx = x0 + w * [0.18, 0.5, 0.82][index];
+                    layout
+                        .knobs
+                        .push((fm_operator_parameter_id(op, offset), knob(cx, op_y)));
+                }
             }
             // Selected-operator envelope stage.
             let op_amp_top = y0 + 544.0;
@@ -5686,6 +5745,19 @@ fn paint_fm_waveform_display(
     );
     let clipped = painter.with_clip_rect(rect);
     let enabled = control.parameter(fm_operator_enable_id(op)) >= 0.5;
+    let use_wavetable = control.parameter(fm_operator_mode_id(op)) >= 0.5;
+    let wavetable = if use_wavetable {
+        Some(
+            control
+                .loaded_fm_wavetable(op)
+                .unwrap_or_else(|| Arc::new(host_core::wavetable::Wavetable::fallback_sine())),
+        )
+    } else {
+        None
+    };
+    let wt_position = control
+        .parameter(fm_operator_wt_pos_id(op))
+        .clamp(0.0, 1.0);
     let waveform = module_plain_value(
         ModuleKind::FmSynth,
         control,
@@ -5719,7 +5791,11 @@ fn paint_fm_waveform_display(
     let mut points = Vec::with_capacity(segments + 1);
     for index in 0..=segments {
         let phase = index as f32 / segments as f32;
-        let value = fm_operator_waveform_sample(waveform, phase);
+        let value = if let Some(table) = wavetable.as_deref() {
+            table.sample(phase, wt_position)
+        } else {
+            fm_operator_waveform_sample(waveform, phase)
+        };
         let x = left + (right - left) * phase;
         points.push(pos2(x, mid - value * amplitude));
     }
@@ -5802,13 +5878,6 @@ fn paint_fm_synth_module_labels(
         &[],
     );
     let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
-    painter.text(
-        to_screen(origin, view, pos2(x0 + 2.0, y0 + 370.0)),
-        Align2::LEFT_CENTER,
-        tr("Wave", "Onde"),
-        header_font.clone(),
-        accent,
-    );
     if let Some(rect_canvas) = layout.fm_waveform_display {
         paint_fm_waveform_display(
             painter,
@@ -7542,7 +7611,12 @@ fn paint_node(
             let Some(control) = node.module.as_ref() else {
                 return;
             };
-            let module_layout = module_control_layout_for(kind, content_canvas, fm_operator);
+            let fm_wavetable = kind == ModuleKind::FmSynth
+                && control.parameter(fm_operator_mode_id(
+                    fm_operator.min(FM_OPERATOR_COUNT - 1),
+                )) >= 0.5;
+            let module_layout =
+                module_control_layout_for(kind, content_canvas, fm_operator, fm_wavetable);
             let accent = if matches!(
                 kind,
                 ModuleKind::Wavetable | ModuleKind::Oscillator | ModuleKind::FmSynth
@@ -11020,6 +11094,124 @@ fn draw_wavetable_chevron(
     clicked
 }
 
+/// Draws the FM Synth operator source toggle ("A" Analog waveforms / "W" Wavetable).
+#[allow(clippy::too_many_arguments)]
+fn draw_fm_operator_mode_controls(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    accent: Color32,
+    fm_operator: usize,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
+    let mode_id = fm_operator_mode_id(op);
+    let current = control.parameter(mode_id) >= 0.5;
+    for (wavetable, rect_canvas, label, tooltip) in [
+        (
+            false,
+            layout.fm_mode_analog,
+            "A",
+            tr("Analog waveforms", "Formes d'onde analogiques"),
+        ),
+        (
+            true,
+            layout.fm_mode_wavetable,
+            "W",
+            tr("Operator wavetable", "Wavetable de l'opérateur"),
+        ),
+    ] {
+        let Some(rect_canvas) = rect_canvas else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, rect_canvas);
+        if screen.width() < 3.0 || screen.height() < 3.0 {
+            continue;
+        }
+        let response = ui.interact(
+            screen,
+            Id::new(("together_fm_operator_mode", node.id, op, label)),
+            if pointer_over_overlay {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        let active = current == wavetable;
+        let hovered = response.hovered();
+        let fill = if active {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40)
+        } else if hovered {
+            CARD_HOVER
+        } else {
+            Color32::from_rgb(32, 32, 35)
+        };
+        let border = if active {
+            accent
+        } else if hovered {
+            TEXT_DIM
+        } else {
+            BORDER_DIM
+        };
+        let text_color = if active { accent } else { TEXT_DIM };
+        let painter = ui.painter();
+        let radius = corner_radius(view.zoom, 2.0);
+        painter.rect_filled(screen, radius, fill);
+        painter.rect_stroke(
+            screen,
+            radius,
+            Stroke::new(1.0f32, border),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            screen.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional((10.0 * view.zoom).max(1.0)),
+            text_color,
+        );
+        let clicked = !pointer_over_overlay && response.clicked();
+        let _ = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tooltip);
+        if clicked && current != wavetable {
+            commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                mode_id,
+                if wavetable { 1.0 } else { 0.0 },
+            );
+        }
+    }
+}
+
+/// Which module owns a wavetable selector (the Wavetable generator or one FM Synth operator).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WavetableSelectorTarget {
+    Module,
+    FmOperator(usize),
+}
+
+impl WavetableSelectorTarget {
+    fn salt(self) -> u32 {
+        match self {
+            Self::Module => 0,
+            Self::FmOperator(operator) => operator as u32 + 1,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_wavetable_selector_controls(
     ui: &mut Ui,
@@ -11031,18 +11223,34 @@ fn draw_wavetable_selector_controls(
     view: CanvasView,
     pointer_over_overlay: bool,
     state: &mut UiState,
+    accent: Color32,
+    target: WavetableSelectorTarget,
 ) {
     ensure_wavetable_catalog(state);
     let entries: WavetableCatalog = state.wavetable_catalog.clone().unwrap_or_default();
-    let accent = wavetable_theme_accent(control);
-    let current_key = control.wavetable_path();
+    let salt = target.salt();
+    let current_key = match target {
+        WavetableSelectorTarget::Module => control.wavetable_path(),
+        WavetableSelectorTarget::FmOperator(operator) => control
+            .fm_wavetable_paths()
+            .get(operator)
+            .cloned()
+            .unwrap_or_default(),
+    };
     let current_index = entries
         .iter()
         .position(|entry| entry.key == current_key)
         .unwrap_or(0);
     let choose = |entry: &host_core::wavetable::WavetableEntry| {
         let mut updated = control.state();
-        updated.wavetable = entry.key.clone();
+        match target {
+            WavetableSelectorTarget::Module => updated.wavetable = entry.key.clone(),
+            WavetableSelectorTarget::FmOperator(operator) => {
+                if let Some(slot) = updated.fm_wavetables.get_mut(operator) {
+                    *slot = entry.key.clone();
+                }
+            }
+        }
         control.set_state(&updated);
         shared.request_set_module_state(node.id, updated);
     };
@@ -11054,7 +11262,7 @@ fn draw_wavetable_selector_controls(
             let clicked = draw_wavetable_chevron(
                 ui,
                 screen,
-                Id::new(("together_wavetable_prev", node.id)),
+                Id::new(("together_wavetable_prev", node.id, salt)),
                 true,
                 view.zoom,
                 !pointer_over_overlay,
@@ -11078,7 +11286,7 @@ fn draw_wavetable_selector_controls(
             let clicked = draw_wavetable_chevron(
                 ui,
                 screen,
-                Id::new(("together_wavetable_next", node.id)),
+                Id::new(("together_wavetable_next", node.id, salt)),
                 false,
                 view.zoom,
                 !pointer_over_overlay,
@@ -11108,7 +11316,7 @@ fn draw_wavetable_selector_controls(
             let mut chosen: Option<usize> = None;
             let mut choice_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt(("together_wavetable_select", node.id))
+                    .id_salt(("together_wavetable_select", node.id, salt))
                     .max_rect(screen)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
@@ -11131,7 +11339,7 @@ fn draw_wavetable_selector_controls(
             let mut dropdown_open = false;
             let response = choice_ui
                 .add_enabled_ui(!pointer_over_overlay, |ui| {
-                    egui::ComboBox::from_id_salt(("together_wavetable_combo", node.id))
+                    egui::ComboBox::from_id_salt(("together_wavetable_combo", node.id, salt))
                         .selected_text(
                             egui::RichText::new(selected_text)
                                 .size((EDITABLE_VALUE_FONT_SIZE * view.zoom).max(1.0))
@@ -11147,7 +11355,7 @@ fn draw_wavetable_selector_controls(
                             let search_width = (ui.available_width() - 6.0).max(80.0);
                             let _ = ui.add(
                                 egui::TextEdit::singleline(&mut state.wavetable_search)
-                                    .id(Id::new(("together_wavetable_search", node.id)))
+                                    .id(Id::new(("together_wavetable_search", node.id, salt)))
                                     .hint_text(tr(
                                         "Search wavetables...",
                                         "Rechercher des wavetables...",
@@ -11186,7 +11394,7 @@ fn draw_wavetable_selector_controls(
                                 let mut toggled_folder: Option<String> = None;
                                 let mut toggled_favorite: Option<String> = None;
                                 egui::ScrollArea::vertical()
-                                    .id_salt(("together_wavetable_list", node.id))
+                                    .id_salt(("together_wavetable_list", node.id, salt))
                                     .auto_shrink([false, false])
                                     .max_height(260.0)
                                     .show(ui, |ui| {
@@ -11208,6 +11416,7 @@ fn draw_wavetable_selector_controls(
                                             .id_salt((
                                                 "together_wavetable_folder",
                                                 node.id,
+                                                salt,
                                                 group.folder.as_str(),
                                             ))
                                             .open(Some(open))
@@ -12307,7 +12516,9 @@ fn draw_module_controls(
     } else {
         0
     };
-    let mut layout = module_control_layout_for(kind, content, fm_operator);
+    let fm_wavetable = kind == ModuleKind::FmSynth
+        && control.parameter(fm_operator_mode_id(fm_operator)) >= 0.5;
+    let mut layout = module_control_layout_for(kind, content, fm_operator, fm_wavetable);
     let accent = if matches!(
         kind,
         ModuleKind::Wavetable | ModuleKind::Oscillator | ModuleKind::FmSynth
@@ -12328,7 +12539,8 @@ fn draw_module_controls(
             fm_operator,
         ) {
             state.canvas.fm_operators.insert(node.id, chosen);
-            layout = module_control_layout_for(kind, content, chosen);
+            let fm_wavetable = control.parameter(fm_operator_mode_id(chosen)) >= 0.5;
+            layout = module_control_layout_for(kind, content, chosen, fm_wavetable);
         }
     }
 
@@ -12419,6 +12631,8 @@ fn draw_module_controls(
             view,
             pointer_over_overlay,
             state,
+            wavetable_theme_accent(control),
+            WavetableSelectorTarget::Module,
         );
         draw_amplitude_stage_controls(
             ui,
@@ -12575,6 +12789,36 @@ fn draw_module_controls(
         );
     }
     if kind == ModuleKind::FmSynth {
+        draw_fm_operator_mode_controls(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            accent,
+            fm_operator,
+            state,
+            host_sync,
+        );
+        if fm_wavetable {
+            draw_wavetable_selector_controls(
+                ui,
+                shared,
+                node,
+                control,
+                &layout,
+                origin,
+                view,
+                pointer_over_overlay,
+                state,
+                accent,
+                WavetableSelectorTarget::FmOperator(fm_operator),
+            );
+        }
         let algorithm = module_plain_value(ModuleKind::FmSynth, control, FM_PARAM_ALGORITHM)
             .round()
             .clamp(0.0, (FM_ALGORITHM_COUNT - 1) as f64)
@@ -32543,7 +32787,7 @@ mod tests {
         );
         assert!(!module_value_edit_matches(&state, node.id, 12));
         let next = ctx
-            .read_response(Id::new(("together_wavetable_next", node.id)))
+            .read_response(Id::new(("together_wavetable_next", node.id, 0u32)))
             .expect("next wavetable chevron response")
             .rect
             .center();
@@ -33005,7 +33249,7 @@ mod tests {
             "OP4",
             "Ratio",
             "Fine",
-            "Wave",
+            "W",
             "Sine",
             "Enable",
             "OP 1 EG",
@@ -33029,7 +33273,7 @@ mod tests {
             .find(|layout| layout.id == node.id)
             .expect("fm synth layout");
         let content = module_content_rect(&node, node_layout.rect);
-        let layout = module_control_layout_for(ModuleKind::FmSynth, content, 0);
+        let layout = module_control_layout_for(ModuleKind::FmSynth, content, 0, false);
         let click_at_pos = |state: &mut UiState, position: Pos2, time: f64| {
             let _ = frame(
                 state,
@@ -33135,6 +33379,41 @@ mod tests {
             fm_edges_mask(&control, 0),
             0,
             "a cyclic modulation edge must be refused"
+        );
+        // Switching the selected operator (OP2) to Wavetable mode swaps the Wave dropdown for
+        // the wavetable selector and shows the WT Pos knob.
+        let w_button = rect_to_screen(
+            geometry.origin,
+            geometry.view,
+            layout.fm_mode_wavetable.expect("W mode button"),
+        );
+        click_at_pos(&mut state, w_button.center(), 1.6);
+        assert!(
+            wait_until(
+                || control.parameter(fm_operator_mode_id(1)) >= 0.5,
+                Duration::from_secs(5)
+            ),
+            "clicking W must switch the operator to wavetable mode"
+        );
+        let mut wavetable_frame = None;
+        for step in 0..12 {
+            let output = frame(&mut state, Vec::new(), 1.7 + step as f64 * 0.05);
+            if rendered_text_center(&output, "WT Pos").is_some() {
+                wavetable_frame = Some(output);
+                break;
+            }
+        }
+        assert!(
+            wavetable_frame.is_some(),
+            "Wavetable mode must show the WT Pos knob"
+        );
+        let wavetable_layout = module_control_layout_for(ModuleKind::FmSynth, content, 1, true);
+        assert!(
+            wavetable_layout.wavetable_select.is_some()
+                && wavetable_layout.wavetable_prev.is_some()
+                && wavetable_layout.wavetable_next.is_some()
+                && wavetable_layout.wavetable_folders.is_some(),
+            "Wavetable mode must expose the full wavetable selector"
         );
         slot.deactivate();
         drop(slot);

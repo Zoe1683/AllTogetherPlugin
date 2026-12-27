@@ -2565,6 +2565,18 @@ impl ModulePlan {
             if kind == ModuleKind::Wavetable && !saved.wavetable.trim().is_empty() {
                 state.wavetable = saved.wavetable.clone();
             }
+            if kind == ModuleKind::FmSynth {
+                for (index, key) in saved
+                    .fm_wavetables
+                    .iter()
+                    .take(host_core::modules::FM_OPERATOR_COUNT)
+                    .enumerate()
+                {
+                    if !key.trim().is_empty() {
+                        state.fm_wavetables[index] = key.clone();
+                    }
+                }
+            }
             state.theme_color = saved.theme_color;
         }
         if matches!(kind, ModuleKind::Sampler | ModuleKind::Granular) {
@@ -2644,6 +2656,11 @@ impl ModulePlan {
                 state.wavetable
             } else {
                 String::new()
+            },
+            fm_wavetables: if self.kind == ModuleKind::FmSynth {
+                state.fm_wavetables.to_vec()
+            } else {
+                Vec::new()
             },
             theme_color: if matches!(
                 self.kind,
@@ -3512,6 +3529,8 @@ fn same_audio_structure(a: &GraphPlan, b: &GraphPlan) -> bool {
                 left.kind == right.kind
                     && (left.kind != ModuleKind::Wavetable
                         || left.state.wavetable == right.state.wavetable)
+                    && (left.kind != ModuleKind::FmSynth
+                        || left.state.fm_wavetables == right.state.fm_wavetables)
                     && (!matches!(left.kind, ModuleKind::Sampler | ModuleKind::Granular)
                         || (left.state.sample == right.state.sample
                             && (left.kind != ModuleKind::Sampler
@@ -4268,8 +4287,10 @@ impl Loader {
                 ) && (module_plan.state.sample != state.sample
                     || (module_plan.kind == ModuleKind::Sampler
                         && module_plan.state.samples != state.samples));
-                let wavetable_changed = module_plan.kind == ModuleKind::Wavetable
-                    && module_plan.state.wavetable != state.wavetable;
+                let wavetable_changed = (module_plan.kind == ModuleKind::Wavetable
+                    && module_plan.state.wavetable != state.wavetable)
+                    || (module_plan.kind == ModuleKind::FmSynth
+                        && module_plan.state.fm_wavetables != state.fm_wavetables);
                 let backup = self.plan.clone();
                 if let Some(entry) = self.plan.nodes.iter_mut().find(|entry| entry.id == node) {
                     if let PlanKind::Module(plan) = &mut entry.kind {
@@ -8135,6 +8156,7 @@ mod tests {
                     splitter_rest_enabled: false,
                     sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    fm_wavetables: Vec::new(),
                     theme_color: None,
                     sample: String::new(),
                     samples: Vec::new(),
@@ -8178,6 +8200,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    fm_wavetables: Vec::new(),
                     theme_color: None,
                     sample: String::new(),
                     samples: Vec::new(),
@@ -8221,6 +8244,7 @@ mod tests {
                         splitter_rest_enabled: false,
                         sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    fm_wavetables: Vec::new(),
                     theme_color: None,
                     sample: String::new(),
                     samples: Vec::new(),
@@ -8272,6 +8296,7 @@ mod tests {
                     splitter_rest_enabled: false,
                     sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    fm_wavetables: Vec::new(),
                     theme_color: None,
                     sample: String::new(),
                     samples: Vec::new(),
@@ -11829,6 +11854,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
                 wavetable: String::new(),
+                fm_wavetables: Vec::new(),
                 theme_color: None,
                 sample: samples[0].clone(),
                 samples: samples.clone(),
@@ -11883,6 +11909,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
                 wavetable: String::new(),
+                fm_wavetables: Vec::new(),
                 theme_color: None,
                 sample: "C:/legacy/sample.wav".to_string(),
                 samples: Vec::new(),
@@ -11969,6 +11996,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
                 wavetable: String::new(),
+                fm_wavetables: Vec::new(),
                 theme_color: None,
                 sample: "C:/legacy/granular.wav".to_string(),
                 samples: Vec::new(),
@@ -12033,6 +12061,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    fm_wavetables: Vec::new(),
                     theme_color: None,
                     sample: String::new(),
                     samples: Vec::new(),
@@ -12082,6 +12111,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: steps.clone(),
                 wavetable: String::new(),
+                fm_wavetables: Vec::new(),
                 theme_color: None,
                 sample: String::new(),
                 samples: Vec::new(),

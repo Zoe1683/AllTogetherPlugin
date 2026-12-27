@@ -217,6 +217,9 @@ pub struct SavedModule {
     /// Wavetable key of the wavetable generator (relative built-in path or absolute user path).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub wavetable: String,
+    /// Per-operator wavetable keys of the FM Synth module (up to 4; empty for other modules).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fm_wavetables: Vec<String>,
     /// Wavetable module theme color (RGB); absent = default crimson accent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_color: Option<[u8; 3]>,
@@ -578,6 +581,7 @@ mod tests {
                         splitter_rest_enabled: false,
                         sequencer_steps: Vec::new(),
                         wavetable: String::new(),
+                        fm_wavetables: Vec::new(),
                         theme_color: None,
                         sample: String::new(),
                         samples: Vec::new(),
