@@ -5718,6 +5718,18 @@ fn paint_fm_algorithm_diagram(
     );
 }
 
+/// Whether the effective (modulation-included) source of an FM Synth operator is Wavetable.
+fn fm_operator_uses_wavetable(
+    graph: &GraphInfo,
+    node_id: NodeId,
+    control: &ModuleControl,
+    operator: usize,
+) -> bool {
+    let operator = operator.min(FM_OPERATOR_COUNT - 1);
+    let mode_id = fm_operator_mode_id(operator);
+    module_parameter_effective(graph, node_id, mode_id, control.parameter(mode_id)) >= 0.5
+}
+
 /// Paints the waveform preview of the selected FM Synth operator below its Wave dropdown.
 #[allow(clippy::too_many_arguments)]
 fn paint_fm_waveform_display(
@@ -5729,6 +5741,8 @@ fn paint_fm_waveform_display(
     fm_operator: usize,
     rect_canvas: Rect,
     accent: Color32,
+    use_wavetable: bool,
+    wt_position: f32,
 ) {
     let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
     let rect = rect_to_screen(origin, view, rect_canvas);
@@ -5745,7 +5759,6 @@ fn paint_fm_waveform_display(
     );
     let clipped = painter.with_clip_rect(rect);
     let enabled = control.parameter(fm_operator_enable_id(op)) >= 0.5;
-    let use_wavetable = control.parameter(fm_operator_mode_id(op)) >= 0.5;
     let wavetable = if use_wavetable {
         Some(
             control
@@ -5755,9 +5768,7 @@ fn paint_fm_waveform_display(
     } else {
         None
     };
-    let wt_position = control
-        .parameter(fm_operator_wt_pos_id(op))
-        .clamp(0.0, 1.0);
+    let wt_position = wt_position.clamp(0.0, 1.0);
     let waveform = module_plain_value(
         ModuleKind::FmSynth,
         control,
@@ -5836,6 +5847,8 @@ fn paint_fm_synth_module_labels(
     content: Rect,
     layout: &ModuleControlLayout,
     fm_operator: usize,
+    graph: &GraphInfo,
+    node_id: NodeId,
 ) {
     let x0 = content.min.x;
     let y0 = content.min.y;
@@ -5878,6 +5891,14 @@ fn paint_fm_synth_module_labels(
         &[],
     );
     let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
+    let use_wavetable = fm_operator_uses_wavetable(graph, node_id, control, op);
+    let wt_id = fm_operator_wt_pos_id(op);
+    let wt_position = module_parameter_effective(
+        graph,
+        node_id,
+        wt_id,
+        control.parameter(wt_id),
+    );
     if let Some(rect_canvas) = layout.fm_waveform_display {
         paint_fm_waveform_display(
             painter,
@@ -5888,6 +5909,8 @@ fn paint_fm_synth_module_labels(
             op,
             rect_canvas,
             accent,
+            use_wavetable,
+            wt_position,
         );
     }
     let op_header = format!("OP {} EG", op + 1);
@@ -7612,9 +7635,7 @@ fn paint_node(
                 return;
             };
             let fm_wavetable = kind == ModuleKind::FmSynth
-                && control.parameter(fm_operator_mode_id(
-                    fm_operator.min(FM_OPERATOR_COUNT - 1),
-                )) >= 0.5;
+                && fm_operator_uses_wavetable(graph, node.id, control, fm_operator);
             let module_layout =
                 module_control_layout_for(kind, content_canvas, fm_operator, fm_wavetable);
             let accent = if matches!(
@@ -7691,6 +7712,8 @@ fn paint_node(
                     content_canvas,
                     &module_layout,
                     fm_operator,
+                    graph,
+                    node.id,
                 );
             } else {
                 if kind == ModuleKind::StepSequencer {
@@ -11114,6 +11137,7 @@ fn draw_fm_operator_mode_controls(
     let op = fm_operator.min(FM_OPERATOR_COUNT - 1);
     let mode_id = fm_operator_mode_id(op);
     let current = control.parameter(mode_id) >= 0.5;
+    let modulation = module_parameter_modulation(graph, node.id, mode_id);
     for (wavetable, rect_canvas, label, tooltip) in [
         (
             false,
@@ -11177,6 +11201,7 @@ fn draw_fm_operator_mode_controls(
             FontId::proportional((10.0 * view.zoom).max(1.0)),
             text_color,
         );
+        paint_module_modulation_overlay(painter, screen, &modulation, false);
         let clicked = !pointer_over_overlay && response.clicked();
         let _ = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -12521,7 +12546,7 @@ fn draw_module_controls(
         0
     };
     let mut fm_wavetable = kind == ModuleKind::FmSynth
-        && control.parameter(fm_operator_mode_id(fm_operator)) >= 0.5;
+        && fm_operator_uses_wavetable(graph, node.id, control, fm_operator);
     let mut layout = module_control_layout_for(kind, content, fm_operator, fm_wavetable);
     let accent = if matches!(
         kind,
@@ -12544,7 +12569,7 @@ fn draw_module_controls(
         ) {
             state.canvas.fm_operators.insert(node.id, chosen);
             fm_operator = chosen;
-            fm_wavetable = control.parameter(fm_operator_mode_id(chosen)) >= 0.5;
+            fm_wavetable = fm_operator_uses_wavetable(graph, node.id, control, chosen);
             layout = module_control_layout_for(kind, content, chosen, fm_wavetable);
         }
     }
