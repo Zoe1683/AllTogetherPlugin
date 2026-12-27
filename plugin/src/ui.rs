@@ -11352,16 +11352,21 @@ fn draw_wavetable_selector_controls(
                             dropdown_open = true;
                             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                             ui.set_min_width(screen.width().max(240.0));
-                            let search_width = (ui.available_width() - 16.0).max(80.0);
-                            let _ = ui.add(
-                                egui::TextEdit::singleline(&mut state.wavetable_search)
-                                    .id(Id::new(("together_wavetable_search", node.id, salt)))
-                                    .hint_text(tr(
-                                        "Search wavetables...",
-                                        "Rechercher des wavetables...",
-                                    ))
-                                    .desired_width(search_width),
-                            );
+                            let available_width = ui.available_width();
+                            let search_width = (available_width - 16.0).max(80.0);
+                            let search_pad = ((available_width - search_width) * 0.5).max(0.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(search_pad);
+                                let _ = ui.add(
+                                    egui::TextEdit::singleline(&mut state.wavetable_search)
+                                        .id(Id::new(("together_wavetable_search", node.id, salt)))
+                                        .hint_text(tr(
+                                            "Search wavetables...",
+                                            "Rechercher des wavetables...",
+                                        ))
+                                        .desired_width(search_width),
+                                );
+                            });
                             ui.horizontal(|ui| {
                                 ui.checkbox(
                                     &mut state.wavetable_favorites_only,
