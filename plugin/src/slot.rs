@@ -3510,7 +3510,9 @@ fn same_macro_model(a: &GraphPlan, b: &GraphPlan) -> bool {
 
 /// Whether two graph plans compile to the same audio graph and plugin set. Positions, names,
 /// state blobs and the patch title are deliberately ignored: changing only those does not
-/// require a rebuild. Bypass flags are part of the audio behaviour and do force a rebuild.
+/// require a rebuild. FM Synth operator wavetables are also ignored because they are hot-swapped
+/// through `ModuleControl` without recreating the processor or resetting voices. Bypass flags
+/// are part of the audio behaviour and do force a rebuild.
 fn same_audio_structure(a: &GraphPlan, b: &GraphPlan) -> bool {
     if a.connections != b.connections || a.nodes.len() != b.nodes.len() {
         return false;
@@ -3529,8 +3531,6 @@ fn same_audio_structure(a: &GraphPlan, b: &GraphPlan) -> bool {
                 left.kind == right.kind
                     && (left.kind != ModuleKind::Wavetable
                         || left.state.wavetable == right.state.wavetable)
-                    && (left.kind != ModuleKind::FmSynth
-                        || left.state.fm_wavetables == right.state.fm_wavetables)
                     && (!matches!(left.kind, ModuleKind::Sampler | ModuleKind::Granular)
                         || (left.state.sample == right.state.sample
                             && (left.kind != ModuleKind::Sampler
@@ -3818,6 +3818,15 @@ impl Loader {
             .replace_from_loader(self.plan.to_saved_patch());
     }
 
+    /// Drops superseded FM wavetable banks once the audio thread has moved past them.
+    fn reclaim_fm_wavetables(&self) {
+        let audio_idle = !self.shared.processing.load(Ordering::Acquire)
+            || self.shared.active.load(Ordering::Acquire).is_null();
+        for control in self.module_controls.values() {
+            control.reclaim_fm_wavetables(audio_idle);
+        }
+    }
+
     fn run(mut self) {
         loop {
             // This thread owns the hosted plugin instances, so plugin editors are created and
@@ -3846,6 +3855,7 @@ impl Loader {
             }
             self.poll_latency_changes();
             self.drain_retired();
+            self.reclaim_fm_wavetables();
         }
         // Make sure nothing is leaked on shutdown, including a graph the audio thread retired
         // just before the host deactivated/destroyed the plugin.
@@ -4277,20 +4287,17 @@ impl Loader {
                     self.report_error(tr("Incompatible module state", "État de module incompatible").to_string());
                     return;
                 }
+                let kind = module_plan.kind;
                 let state = state.sanitized();
                 if module_plan.state == state {
                     return;
                 }
-                let sample_changed = matches!(
-                    module_plan.kind,
-                    ModuleKind::Sampler | ModuleKind::Granular
-                ) && (module_plan.state.sample != state.sample
-                    || (module_plan.kind == ModuleKind::Sampler
-                        && module_plan.state.samples != state.samples));
-                let wavetable_changed = (module_plan.kind == ModuleKind::Wavetable
-                    && module_plan.state.wavetable != state.wavetable)
-                    || (module_plan.kind == ModuleKind::FmSynth
-                        && module_plan.state.fm_wavetables != state.fm_wavetables);
+                let sample_changed = matches!(kind, ModuleKind::Sampler | ModuleKind::Granular)
+                    && (module_plan.state.sample != state.sample
+                        || (kind == ModuleKind::Sampler
+                            && module_plan.state.samples != state.samples));
+                let wavetable_changed = kind == ModuleKind::Wavetable
+                    && module_plan.state.wavetable != state.wavetable;
                 let backup = self.plan.clone();
                 if let Some(entry) = self.plan.nodes.iter_mut().find(|entry| entry.id == node) {
                     if let PlanKind::Module(plan) = &mut entry.kind {
@@ -4303,6 +4310,11 @@ impl Loader {
                     .or_insert_with(|| Arc::new(ModuleControl::new(&state)))
                     .clone();
                 control.set_state(&state);
+                if kind == ModuleKind::FmSynth {
+                    // Hot-swap the operator wavetables: the audio thread picks up the new bank
+                    // on its next block without rebuilding the graph or resetting voices.
+                    control.ensure_fm_wavetables_loaded();
+                }
                 self.last_module_update = None;
                 self.last_sequencer_update = None;
                 self.push_undo(backup);
@@ -5259,6 +5271,9 @@ impl Loader {
                         .or_insert_with(|| Arc::new(ModuleControl::new(&module.state)))
                         .clone();
                     control.set_state(&module.state);
+                    if module.kind == ModuleKind::FmSynth {
+                        control.ensure_fm_wavetables_loaded();
+                    }
                 }
                 _ => {}
             }
@@ -13009,6 +13024,178 @@ mod tests {
             .and_then(|entry| entry.module.as_ref())
             .expect("saved wavetable module");
         assert_eq!(saved_module.wavetable, "Basic/Triangle.wt");
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn fm_wavetable_change_hot_swaps_without_rebuild_and_keeps_held_voice() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared()
+            .request_add_module_at(ModuleKind::FmSynth, Some((320.0, 120.0)));
+        let graph = wait_graph(&slot, "fm synth module added", |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::FmSynth))
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::FmSynth))
+            .expect("fm synth node")
+            .clone();
+        let control = node.module.clone().expect("fm synth control");
+
+        slot.shared().request_disconnect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        slot.shared().request_connect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: node.id, port: 0 },
+            PortType::Midi,
+        );
+        slot.shared().request_connect(
+            PortRef { node: node.id, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        let graph = wait_graph(&slot, "fm synth wired", |graph| {
+            graph.connections.len() == 2
+        });
+        let generation = graph.generation;
+
+        let host_values = host_values_from(&host);
+        slot.clear_midi_input();
+        slot.push_midi_input(MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 69,
+            velocity: 1.0,
+            note_id: None,
+        });
+        let mut initial_peak = 0.0f32;
+        for _ in 0..4 {
+            initial_peak = initial_peak.max(process_peak(&mut slot, 64, 0.0, &host_values));
+        }
+        assert!(
+            initial_peak > 0.02,
+            "fm synth should produce sound before wavetable change: {initial_peak}"
+        );
+        slot.clear_midi_input();
+        let before = control
+            .loaded_fm_wavetable(0)
+            .expect("initial fm operator wavetable preview");
+
+        // Selecting another wavetable must hot-swap the bank on the loader thread, not rebuild
+        // the graph (which would reset all built-in module voices).
+        let mut new_state = control.state();
+        new_state.fm_wavetables[0] = "Basic/Triangle.wt".to_string();
+        control.set_state(&new_state);
+        slot.shared().request_set_module_state(node.id, new_state);
+        assert!(
+            wait_until(
+                || control.loaded_fm_wavetable(0).is_some_and(|table| {
+                    !Arc::ptr_eq(&table, &before)
+                }),
+                Duration::from_secs(5)
+            ),
+            "fm operator wavetable selection did not publish the new table"
+        );
+        assert_eq!(
+            slot.shared()
+                .status()
+                .graph
+                .as_ref()
+                .map(|graph| graph.generation),
+            Some(generation),
+            "fm wavetable selection must not rebuild the audio graph"
+        );
+
+        // The note was held (no new NoteOn): a graph rebuild would have reset the voice to
+        // silence, while the hot-swapped bank kept the FM voice playing.
+        let mut continued_peak = 0.0f32;
+        for _ in 0..4 {
+            continued_peak = continued_peak.max(process_peak(&mut slot, 64, 0.0, &host_values));
+        }
+        assert!(
+            continued_peak > 0.02,
+            "held FM voice must continue across wavetable hot-swap: {continued_peak}"
+        );
+
+        let swapped = control
+            .loaded_fm_wavetable(0)
+            .expect("swapped fm operator wavetable preview");
+        let saved = slot.persisted_patch().snapshot();
+        let saved_module = saved
+            .nodes
+            .iter()
+            .find(|entry| entry.id == node.id)
+            .and_then(|entry| entry.module.as_ref())
+            .expect("saved fm synth module");
+        assert_eq!(saved_module.fm_wavetables[0], "Basic/Triangle.wt");
+
+        // Undoing the selection hot-swaps the previous wavetable back without rebuilding.
+        slot.shared().request_undo();
+        let default_key = host_core::wavetable::DEFAULT_WAVETABLE_KEY;
+        assert!(
+            wait_until(
+                || {
+                    let saved = slot.persisted_patch().snapshot();
+                    saved
+                        .nodes
+                        .iter()
+                        .find(|entry| entry.id == node.id)
+                        .and_then(|entry| entry.module.as_ref())
+                        .is_some_and(|module| module.fm_wavetables.first().is_some_and(|key| key == default_key))
+                        && control.loaded_fm_wavetable(0).is_some_and(|table| {
+                            !Arc::ptr_eq(&table, &swapped)
+                        })
+                },
+                Duration::from_secs(5)
+            ),
+            "undoing the wavetable selection did not hot-swap the previous table"
+        );
+        assert_eq!(
+            slot.shared()
+                .status()
+                .graph
+                .as_ref()
+                .map(|graph| graph.generation),
+            Some(generation),
+            "undoing an FM wavetable selection must not rebuild the audio graph"
+        );
+        let mut undo_peak = 0.0f32;
+        for _ in 0..4 {
+            undo_peak = undo_peak.max(process_peak(&mut slot, 64, 0.0, &host_values));
+        }
+        assert!(
+            undo_peak > 0.02,
+            "held FM voice must continue across wavetable undo: {undo_peak}"
+        );
+
+        // An unrelated graph rebuild with unchanged FM keys must reuse the cached bank.
+        let current = control
+            .loaded_fm_wavetable(0)
+            .expect("current fm operator wavetable preview");
+        slot.shared()
+            .request_add_module_at(ModuleKind::Lfo, Some((620.0, 120.0)));
+        let rebuilt = wait_graph(&slot, "unrelated rebuild", |graph| {
+            graph.nodes.len() == 4
+        });
+        assert!(rebuilt.generation > generation);
+        let cached = control
+            .loaded_fm_wavetable(0)
+            .expect("cached fm operator wavetable preview");
+        assert!(
+            Arc::ptr_eq(&current, &cached),
+            "an unrelated rebuild must reuse the loaded FM wavetable bank"
+        );
         slot.deactivate();
         drop(slot);
     }

@@ -6,7 +6,7 @@
 //! methods never allocate, lock, log or panic: all scratch state is fixed-size and preallocated,
 //! and MIDI events are only written into preallocated output buffers (capacity guarded).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{HostError, Result};
@@ -5173,6 +5173,54 @@ impl SplitterRuleAtomics {
     }
 }
 
+/// One generation of loaded FM Synth operator wavetables. The loader publishes a raw pointer
+/// to it; active/retired `Arc`s in `FmWavetableStore` keep it alive until the audio thread has
+/// moved to a newer generation.
+struct FmWavetableBank {
+    tables: [Arc<Wavetable>; FM_OPERATOR_COUNT],
+    generation: u64,
+}
+
+/// Loader-thread ownership of the FM wavetable banks and of the keys matching the active bank.
+struct FmWavetableStore {
+    active: Option<Arc<FmWavetableBank>>,
+    retired: Vec<Arc<FmWavetableBank>>,
+    loaded_keys: Option<[String; FM_OPERATOR_COUNT]>,
+    next_generation: u64,
+}
+
+impl FmWavetableStore {
+    fn new() -> Self {
+        Self {
+            active: None,
+            retired: Vec::new(),
+            loaded_keys: None,
+            next_generation: 1,
+        }
+    }
+}
+
+/// Loads the four per-operator wavetables for `keys` (loader thread only), reusing a single
+/// loaded table when several operators select the same key.
+fn load_fm_operator_wavetables(
+    keys: &[String; FM_OPERATOR_COUNT],
+) -> [Arc<Wavetable>; FM_OPERATOR_COUNT] {
+    let mut loaded: Vec<(String, Arc<Wavetable>)> = Vec::with_capacity(FM_OPERATOR_COUNT);
+    std::array::from_fn(|index| {
+        let key = &keys[index];
+        if let Some((_, table)) = loaded.iter().find(|(loaded_key, _)| loaded_key == key) {
+            return Arc::clone(table);
+        }
+        let table = Arc::new(
+            wavetable::resolve_wavetable_path(key)
+                .and_then(|path| wavetable::load_wavetable(&path).ok())
+                .unwrap_or_else(Wavetable::fallback_sine),
+        );
+        loaded.push((key.clone(), Arc::clone(&table)));
+        table
+    })
+}
+
 /// Lock-free shared control block of one built-in module. The UI/loader thread writes base
 /// parameter values and module state; the audio thread reads them (and writes back the modulator
 /// output value/phase) using atomics only, so edits apply live without rebuilding the graph.
@@ -5195,6 +5243,14 @@ pub struct ModuleControl {
     wavetable_preview: Mutex<Option<Arc<Wavetable>>>,
     /// Loaded FM Synth operator wavetables shared with the UI frame preview (loader/UI only).
     fm_wavetable_preview: Mutex<[Option<Arc<Wavetable>>; FM_OPERATOR_COUNT]>,
+    /// Published FM operator wavetable bank read lock-free by the audio thread.
+    fm_wavetable_bank: AtomicPtr<FmWavetableBank>,
+    /// Generation of the last bank loaded by the audio thread (0 before the first block).
+    fm_wavetable_in_use: AtomicU64,
+    /// True while superseded FM wavetable banks await reclamation by the loader thread.
+    fm_wavetable_retired: AtomicBool,
+    /// Loader-thread ownership of active/retired FM wavetable banks and cache keys.
+    fm_wavetable_store: Mutex<FmWavetableStore>,
     /// Sample file paths for the 8 Sampler slots / Granular slot 1 (loader/UI threads only).
     sample_path: Mutex<[String; SAMPLER_SAMPLE_SLOTS]>,
     /// Loaded samples shared with the UI waveform preview (loader/UI threads only).
@@ -5274,6 +5330,10 @@ impl ModuleControl {
             theme_color: AtomicU32::new(encode_theme_color(state.theme_color)),
             wavetable_preview: Mutex::new(None),
             fm_wavetable_preview: Mutex::new(std::array::from_fn(|_| None)),
+            fm_wavetable_bank: AtomicPtr::new(std::ptr::null_mut()),
+            fm_wavetable_in_use: AtomicU64::new(0),
+            fm_wavetable_retired: AtomicBool::new(false),
+            fm_wavetable_store: Mutex::new(FmWavetableStore::new()),
             sample_path: Mutex::new(state.samples.clone()),
             sample_preview: Mutex::new(None),
             recorder: Mutex::new(None),
@@ -5466,13 +5526,63 @@ impl ModuleControl {
             .and_then(|guard| guard.get(operator).cloned().flatten())
     }
 
-    /// Stores the loaded FM Synth operator wavetables for the UI preview (loader thread only).
-    pub fn set_loaded_fm_wavetables(&self, tables: [Arc<Wavetable>; FM_OPERATOR_COUNT]) {
-        let mut guard = self
-            .fm_wavetable_preview
+    /// Loader thread only: loads the per-operator wavetables for the current keys, publishes
+    /// them atomically for the audio thread and updates the UI preview. No-op when the active
+    /// bank already matches the keys.
+    pub fn ensure_fm_wavetables_loaded(&self) {
+        let keys = self.fm_wavetable_paths();
+        {
+            let store = self
+                .fm_wavetable_store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if store.active.is_some() && store.loaded_keys.as_ref() == Some(&keys) {
+                return;
+            }
+        }
+        let tables = load_fm_operator_wavetables(&keys);
+        let mut store = self
+            .fm_wavetable_store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = std::array::from_fn(|index| Some(Arc::clone(&tables[index])));
+        if store.active.is_some() && store.loaded_keys.as_ref() == Some(&keys) {
+            return;
+        }
+        let generation = store.next_generation.max(1);
+        store.next_generation = generation.wrapping_add(1).max(1);
+        let bank = Arc::new(FmWavetableBank { tables, generation });
+        let pointer = Arc::as_ptr(&bank) as *mut FmWavetableBank;
+        if let Some(previous) = store.active.replace(Arc::clone(&bank)) {
+            store.retired.push(previous);
+            self.fm_wavetable_retired.store(true, Ordering::Release);
+        }
+        store.loaded_keys = Some(keys);
+        self.fm_wavetable_bank.store(pointer, Ordering::Release);
+        drop(store);
+        if let Ok(mut preview) = self.fm_wavetable_preview.lock() {
+            *preview = std::array::from_fn(|index| Some(Arc::clone(&bank.tables[index])));
+        }
+    }
+
+    /// Loader thread only: drops superseded FM wavetable banks once the audio thread can no
+    /// longer reference them. `audio_idle` is true when no audio block can be running.
+    pub fn reclaim_fm_wavetables(&self, audio_idle: bool) {
+        if !self.fm_wavetable_retired.load(Ordering::Acquire) {
+            return;
+        }
+        let mut store = self
+            .fm_wavetable_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if audio_idle {
+            store.retired.clear();
+        } else {
+            let in_use = self.fm_wavetable_in_use.load(Ordering::Acquire);
+            store.retired.retain(|bank| bank.generation >= in_use);
+        }
+        if store.retired.is_empty() {
+            self.fm_wavetable_retired.store(false, Ordering::Release);
+        }
     }
 
     /// All configured sample file paths (slot 1..8) of a Sampler / Granular module.
@@ -10644,8 +10754,6 @@ struct FmSynthModule {
     control: Arc<ModuleControl>,
     /// Shared precomputed, normalized operator waveform frames (read-only on the audio thread).
     waveforms: &'static [f32],
-    /// Loaded per-operator wavetables read in Wavetable mode (immutable on the audio thread).
-    wavetables: [Arc<Wavetable>; FM_OPERATOR_COUNT],
     sample_rate: f64,
     voices: [FmSynthVoice; FM_MAX_VOICES],
     next_age: u64,
@@ -10654,20 +10762,12 @@ struct FmSynthModule {
 
 impl FmSynthModule {
     fn new(control: Arc<ModuleControl>) -> Self {
-        let wavetables = control.fm_wavetable_paths().map(|key| {
-            Arc::new(
-                wavetable::resolve_wavetable_path(&key)
-                    .and_then(|path| wavetable::load_wavetable(&path).ok())
-                    .unwrap_or_else(Wavetable::fallback_sine),
-            )
-        });
-        control.set_loaded_fm_wavetables(std::array::from_fn(|index| {
-            Arc::clone(&wavetables[index])
-        }));
+        // Loader thread: loads the operator wavetables only when their keys differ from the
+        // active bank, so unrelated graph rebuilds do not re-read the same files.
+        control.ensure_fm_wavetables_loaded();
         Self {
             control,
             waveforms: fm_operator_waveform_table(),
-            wavetables,
             sample_rate: 48_000.0,
             voices: [FmSynthVoice::SILENT; FM_MAX_VOICES],
             next_age: 1,
@@ -10817,6 +10917,19 @@ impl BuiltinModule for FmSynthModule {
         {
             return false;
         }
+        let bank_pointer = self.control.fm_wavetable_bank.load(Ordering::Acquire);
+        if bank_pointer.is_null() {
+            return false;
+        }
+        // SAFETY: the loader keeps every published bank alive in `fm_wavetable_store`
+        // (active or retired) and only drops a retired bank whose generation is lower than
+        // `fm_wavetable_in_use`. New banks always have a higher generation, so the bank read
+        // here cannot be freed before it is recorded below; it then stays alive because its
+        // own generation is never lower than the recorded in-use generation during this block.
+        let wavetable_bank = unsafe { &*bank_pointer };
+        self.control
+            .fm_wavetable_in_use
+            .store(wavetable_bank.generation, Ordering::Release);
         let sample_rate = context.sample_rate as f32;
         let algorithm_index =
             discrete(context.parameters, FM_PARAM_ALGORITHM, FM_ALGORITHM_COUNT);
@@ -11166,7 +11279,7 @@ impl BuiltinModule for FmSynthModule {
                     }
                     let phase_cycles = voice.phases[op] + phase_mod * inv_tau;
                     raw[op] = if runtime[op].use_wavetable {
-                        self.wavetables[op].sample(phase_cycles, runtime[op].wt_position)
+                        wavetable_bank.tables[op].sample(phase_cycles, runtime[op].wt_position)
                     } else {
                         fm_waveform_lookup(
                             self.waveforms,
