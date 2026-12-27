@@ -11352,7 +11352,7 @@ fn draw_wavetable_selector_controls(
                             dropdown_open = true;
                             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                             ui.set_min_width(screen.width().max(240.0));
-                            let search_width = (ui.available_width() - 6.0).max(80.0);
+                            let search_width = (ui.available_width() - 16.0).max(80.0);
                             let _ = ui.add(
                                 egui::TextEdit::singleline(&mut state.wavetable_search)
                                     .id(Id::new(("together_wavetable_search", node.id, salt)))
@@ -33234,7 +33234,7 @@ mod tests {
         };
         let initial = frame(&mut state, Vec::new(), 0.0);
         for label in [
-            "Alg 1",
+            "Custom",
             "Pitch",
             "Octave",
             "Level",

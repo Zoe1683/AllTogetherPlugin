@@ -3079,7 +3079,7 @@ const FM_SYNTH_PARAMS: [ModuleParamDescriptor; 67] = [
         short_title_en: "Algo",
         short_title_fr: "Algo",
         units: "",
-        default_normalized: 0.0,
+        default_normalized: 1.0,
         step_count: 8,
         min_plain: 0.0,
         max_plain: 8.0,
