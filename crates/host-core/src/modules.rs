@@ -4979,12 +4979,7 @@ impl ModuleState {
             rules[3].enabled = false;
         }
         let splitter_names = if kind == ModuleKind::MidiSplitter {
-            [
-                "Basse".to_string(),
-                "Lead".to_string(),
-                String::new(),
-                String::new(),
-            ]
+            std::array::from_fn(|_| "Output".to_string())
         } else {
             std::array::from_fn(|_| String::new())
         };
@@ -5257,6 +5252,8 @@ pub struct ModuleControl {
     /// Last MIDI note seen on the splitter input (u32::MAX = none) and its velocity 0..=127.
     splitter_input_note: AtomicU32,
     splitter_input_velocity: AtomicU32,
+    /// Last MIDI channel received by the channel selector (u32::MAX = none).
+    midi_input_channel: AtomicU32,
     sequencer_steps: [AtomicU32; MODULE_SEQUENCER_MAX_STEPS],
     /// Selected wavetable key for wavetable generator modules (loader/UI threads only).
     wavetable: Mutex<String>,
@@ -5352,6 +5349,7 @@ impl ModuleControl {
             splitter_names: Mutex::new(state.splitter_names.clone()),
             splitter_input_note: AtomicU32::new(u32::MAX),
             splitter_input_velocity: AtomicU32::new(0),
+            midi_input_channel: AtomicU32::new(u32::MAX),
             sequencer_steps,
             wavetable: Mutex::new(state.wavetable.clone()),
             fm_wavetables: Mutex::new(state.fm_wavetables.clone()),
@@ -5510,6 +5508,22 @@ impl ModuleControl {
             .store(u32::from(note.min(127)), Ordering::Release);
         self.splitter_input_velocity
             .store(u32::from(velocity.min(127)), Ordering::Release);
+    }
+
+    /// Last MIDI channel (0..=15) received by the channel selector, if any.
+    pub fn midi_input_channel(&self) -> Option<u8> {
+        let channel = self.midi_input_channel.load(Ordering::Acquire);
+        if channel == u32::MAX {
+            None
+        } else {
+            Some(channel.min(15) as u8)
+        }
+    }
+
+    /// Audio thread: records the last received MIDI channel of the channel selector.
+    pub fn set_midi_input_channel(&self, channel: u8) {
+        self.midi_input_channel
+            .store(u32::from(channel.min(15)), Ordering::Release);
     }
 
     pub fn splitter_rest_enabled(&self) -> bool {
@@ -7675,6 +7689,7 @@ impl BuiltinModule for MidiChannelSelectorModule {
                 break;
             }
             let channel = event.channel().min(15);
+            self.control.set_midi_input_channel(channel);
             match event {
                 MidiEvent::NoteOn { velocity, key, .. } if velocity > 0.0 => {
                     let Some(mapped) = mapped_channel(channel) else {
@@ -14110,6 +14125,7 @@ mod tests {
         assert_eq!(midi_out[0].len(), 2);
         assert_eq!(midi_out[0][0].channel(), 0);
         assert_eq!(midi_out[0][1].channel(), 2);
+        assert_eq!(control.midi_input_channel(), Some(2));
 
         // Remap mode: channel 1 (internal 0) -> channel 5 (internal 4), others unchanged.
         midi_out[0].clear();
@@ -14372,8 +14388,8 @@ mod tests {
         assert_eq!((rule.key_min, rule.key_max), (30, 40));
         assert_eq!((rule.velocity_min, rule.velocity_max), (20, 100));
         let names = control.state().splitter_names;
-        assert_eq!(names[0], "Basse");
-        assert_eq!(names[1], "Lead");
+        assert_eq!(names[0], "Output");
+        assert_eq!(names[1], "Output");
         assert_eq!(names[2].chars().count(), 24);
         assert!(names[2].starts_with("Melody"));
     }

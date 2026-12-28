@@ -1953,6 +1953,7 @@ struct SplitterRuleLayout {
     index: usize,
     output: Rect,
     name: Rect,
+    remove: Option<Rect>,
     notes: Rect,
     notes_min: Rect,
     notes_max: Rect,
@@ -2003,12 +2004,8 @@ fn midi_splitter_visible_rules(control: &ModuleControl) -> Vec<usize> {
     }
 }
 
-fn splitter_output_default_name(index: usize) -> String {
-    match index {
-        0 => tr("Bass", "Basse").to_string(),
-        1 => tr("Lead", "Lead").to_string(),
-        _ => tr_fmt!("Output {}", "Sortie {}", index + 1),
-    }
+fn splitter_output_default_name(_index: usize) -> String {
+    "Output".to_string()
 }
 
 fn splitter_output_name(names: &[String; MODULE_SPLITTER_RULE_COUNT], index: usize) -> String {
@@ -2112,6 +2109,12 @@ struct ModuleControlLayout {
     splitter_rules: Vec<SplitterRuleLayout>,
     splitter_rest: Option<Rect>,
     splitter_add: Option<Rect>,
+    selector_filter: Option<Rect>,
+    selector_remap: Option<Rect>,
+    selector_all: Option<Rect>,
+    selector_none: Option<Rect>,
+    selector_from: Option<Rect>,
+    selector_to: Option<Rect>,
     wavetable_prev: Option<Rect>,
     wavetable_next: Option<Rect>,
     wavetable_select: Option<Rect>,
@@ -2267,6 +2270,12 @@ fn module_control_layout_for(
         splitter_rules: Vec::new(),
         splitter_rest: None,
         splitter_add: None,
+        selector_filter: None,
+        selector_remap: None,
+        selector_all: None,
+        selector_none: None,
+        selector_from: None,
+        selector_to: None,
         wavetable_prev: None,
         wavetable_next: None,
         wavetable_select: None,
@@ -2498,31 +2507,47 @@ fn module_control_layout_for(
             layout.display = Some(content);
         }
         ModuleKind::MidiChannelSelector => {
-            layout.choices.push((
-                1,
-                Rect::from_min_max(pos2(x0, y0 + 4.0), pos2(x0 + w * 0.34, y0 + 22.0)),
+            let mode_gap = 8.0f32;
+            let mode_w = (w - mode_gap) / 2.0;
+            layout.selector_filter = Some(Rect::from_min_max(
+                pos2(x0, y0 + 2.0),
+                pos2(x0 + mode_w, y0 + 30.0),
             ));
-            layout.choices.push((
-                2,
-                Rect::from_min_max(pos2(x0 + w * 0.36, y0 + 4.0), pos2(x0 + w * 0.67, y0 + 22.0)),
+            layout.selector_remap = Some(Rect::from_min_max(
+                pos2(x0 + mode_w + mode_gap, y0 + 2.0),
+                pos2(x0 + w, y0 + 30.0),
             ));
-            layout.choices.push((
-                3,
-                Rect::from_min_max(pos2(x0 + w * 0.69, y0 + 4.0), pos2(x0 + w, y0 + 22.0)),
+            layout.selector_all = Some(Rect::from_min_max(
+                pos2(x0 + w - 110.0, y0 + 42.0),
+                pos2(x0 + w - 58.0, y0 + 60.0),
+            ));
+            layout.selector_none = Some(Rect::from_min_max(
+                pos2(x0 + w - 52.0, y0 + 42.0),
+                pos2(x0 + w, y0 + 60.0),
             ));
             let cols = 8usize;
-            let gap = 2.0f32;
+            let gap = 5.0f32;
             let cell_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
             for channel in 0..16u8 {
                 let col = channel as usize % cols;
                 let row = channel as usize / cols;
                 let left = x0 + col as f32 * (cell_w + gap);
-                let top = y0 + 54.0 + row as f32 * 28.0;
+                let top = y0 + 64.0 + row as f32 * 31.0;
                 layout.channel_buttons.push((
                     channel,
-                    Rect::from_min_max(pos2(left, top), pos2(left + cell_w, top + 22.0)),
+                    Rect::from_min_max(pos2(left, top), pos2(left + cell_w, top + 26.0)),
                 ));
             }
+            let remap_gap = 36.0f32;
+            let field_w = (w - remap_gap) / 2.0;
+            layout.selector_from = Some(Rect::from_min_max(
+                pos2(x0, y0 + 58.0),
+                pos2(x0 + field_w, y0 + 88.0),
+            ));
+            layout.selector_to = Some(Rect::from_min_max(
+                pos2(x0 + w - field_w, y0 + 58.0),
+                pos2(x0 + w, y0 + 88.0),
+            ));
         }
         ModuleKind::MidiSplitter => {
             // Header monitor, split bar (display), scale, table header, one row per enabled
@@ -2546,9 +2571,22 @@ fn module_control_layout_for(
                     )
                 };
                 let output = column(0.0, 0.16);
+                let remove = if visible.len() > 1 {
+                    Some(Rect::from_min_max(
+                        pos2(x0 + w * 0.16 - 20.0, top + 5.0),
+                        pos2(x0 + w * 0.16 - 2.0, top + MIDI_SPLITTER_ROW_HEIGHT - 5.0),
+                    ))
+                } else {
+                    None
+                };
+                let name_end = if remove.is_some() {
+                    x0 + w * 0.16 - 24.0
+                } else {
+                    x0 + w * 0.16 - 6.0
+                };
                 let name = Rect::from_min_max(
                     pos2(x0 + w * 0.0 + 24.0, top + 3.0),
-                    pos2(x0 + w * 0.16 - 6.0, top + MIDI_SPLITTER_ROW_HEIGHT - 3.0),
+                    pos2(name_end, top + MIDI_SPLITTER_ROW_HEIGHT - 3.0),
                 );
                 let notes = column(0.165, 0.405);
                 let velocity = column(0.42, 0.66);
@@ -2590,6 +2628,7 @@ fn module_control_layout_for(
                     index: rule_index,
                     output,
                     name,
+                    remove,
                     notes,
                     notes_min,
                     notes_max,
@@ -2609,7 +2648,7 @@ fn module_control_layout_for(
                 pos2(x0 + 176.0, bottom_y + 26.0),
             ));
             layout.splitter_rest = Some(Rect::from_min_max(
-                pos2(x0 + w - 250.0, bottom_y),
+                pos2(x0 + w - 300.0, bottom_y),
                 pos2(x0 + w, bottom_y + 26.0),
             ));
         }
@@ -6222,6 +6261,33 @@ fn paint_encephalogram_trace(
 /// Draws the live visualisation inside a modulator module card (LFO waveform/position, ADSR
 /// curve/level, sidechain meter or filter frequency response). `display_canvas` is in canvas
 /// coordinates.
+/// Right-pointing chevron drawn with two line segments (avoids missing arrow glyphs).
+fn paint_chevron_right(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+    thickness: f32,
+) {
+    let half_h = size * 0.5;
+    let half_w = size * 0.32;
+    let stroke = Stroke::new(thickness, color);
+    painter.line_segment(
+        [
+            pos2(center.x - half_w, center.y - half_h),
+            pos2(center.x + half_w, center.y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - half_w, center.y + half_h),
+            pos2(center.x + half_w, center.y),
+        ],
+        stroke,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_splitter_field_frame(
     painter: &egui::Painter,
@@ -6259,26 +6325,45 @@ fn paint_midi_splitter_panel(
     let font_label = FontId::proportional((9.0 * zoom).max(1.0));
     let font_small = FontId::proportional((8.5 * zoom).max(1.0));
 
-    // Input monitor, top right.
-    let monitor_text = match control.splitter_input_monitor() {
+    // Input monitor, top right: label, chevron and the last note/velocity.
+    let content_screen = rect_to_screen(origin, view, content);
+    let monitor_value = match control.splitter_input_monitor() {
         Some((note, velocity)) => tr_fmt!(
-            "Input ● {}, vel. {}",
-            "Entrée ● {}, vél. {}",
+            "{}, vel. {}",
+            "{}, vél. {}",
             midi_note_name(i32::from(note)),
             velocity
         ),
-        None => tr("Input ● —", "Entrée ● —").to_string(),
+        None => "—".to_string(),
     };
-    painter.text(
-        to_screen(
-            origin,
-            view,
-            pos2(content.max.x - 2.0, y0 + 5.0),
+    let value_galley = painter.layout_no_wrap(monitor_value, font_label.clone(), TEXT_DIM);
+    let value_left = content_screen.max.x
+        - 2.0 * view.zoom
+        - value_galley.size().x;
+    let monitor_y = content_screen.min.y + 5.0 * view.zoom;
+    painter.galley(
+        pos2(
+            value_left,
+            monitor_y - value_galley.size().y * 0.5,
         ),
-        Align2::RIGHT_CENTER,
-        monitor_text,
-        font_label.clone(),
+        value_galley,
         TEXT_DIM,
+    );
+    let input_label = tr("Input", "Entrée");
+    let label_galley = painter.layout_no_wrap(input_label.to_string(), font_label.clone(), TEXT_DIM);
+    let chevron_x = value_left - 6.0 * view.zoom;
+    let label_left = chevron_x - 7.0 * view.zoom - label_galley.size().x;
+    painter.galley(
+        pos2(label_left, monitor_y - label_galley.size().y * 0.5),
+        label_galley,
+        TEXT_DIM,
+    );
+    paint_chevron_right(
+        painter,
+        pos2(chevron_x, monitor_y),
+        4.8 * view.zoom,
+        TEXT_DIM,
+        (1.0 * view.zoom).max(1.0),
     );
 
     // Colored note-range split bar.
@@ -6414,14 +6499,228 @@ fn paint_midi_splitter_panel(
         for range in [rule_layout.notes, rule_layout.velocity] {
             let range_screen = rect_to_screen(origin, view, range);
             if range_screen.width() >= 20.0 {
-                painter.text(
+                paint_chevron_right(
+                    painter,
                     range_screen.center(),
-                    Align2::CENTER_CENTER,
-                    "→",
-                    font_label.clone(),
+                    7.5 * view.zoom,
                     TEXT_DIM,
+                    (1.15 * view.zoom).max(1.0),
                 );
             }
+        }
+        if let Some(remove_canvas) = rule_layout.remove {
+            let remove_screen = rect_to_screen(origin, view, remove_canvas);
+            let center = remove_screen.center();
+            let radius = 3.2 * view.zoom;
+            let stroke = Stroke::new((1.2 * view.zoom).max(1.0), TEXT_DIM);
+            painter.line_segment(
+                [
+                    center + vec2(-radius, -radius),
+                    center + vec2(radius, radius),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + vec2(-radius, radius),
+                    center + vec2(radius, -radius),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+/// Paints the MIDI Channel Selector reference panel (filter mode grid or remap dropdowns).
+#[allow(clippy::too_many_arguments)]
+fn paint_midi_channel_selector_panel(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    content: Rect,
+) {
+    let content_screen = rect_to_screen(origin, view, content);
+    let y0 = content.min.y;
+    let font_label = FontId::proportional((9.5 * zoom).max(1.0));
+    let font_small = FontId::proportional((9.0 * zoom).max(1.0));
+    let blue = Color32::from_rgb(96, 160, 255);
+    let blue_border = Color32::from_rgb(72, 128, 220);
+    let blue_fill = Color32::from_rgb(24, 37, 58);
+    let link_blue = Color32::from_rgb(78, 158, 255);
+    let remap_mode = control.parameter(1) >= 0.5;
+
+    // Received channel monitor, top right.
+    let monitor_text = match control.midi_input_channel() {
+        Some(channel) => tr_fmt!("received: ch {}", "reçu : ch {}", channel + 1),
+        None => tr("received: —", "reçu : —").to_string(),
+    };
+    let monitor_galley =
+        painter.layout_no_wrap(monitor_text, font_small.clone(), TEXT_DIM);
+    let monitor_left = content_screen.max.x - 2.0 * view.zoom - monitor_galley.size().x;
+    let monitor_y = content_screen.min.y + 5.0 * view.zoom;
+    painter.circle_filled(
+        pos2(monitor_left - 7.0 * view.zoom, monitor_y),
+        2.0 * view.zoom,
+        TEXT_DIM,
+    );
+    painter.galley(
+        pos2(monitor_left, monitor_y - monitor_galley.size().y * 0.5),
+        monitor_galley,
+        TEXT_DIM,
+    );
+
+    // Mode buttons.
+    for (rect_opt, selected, label) in [
+        (layout.selector_filter, !remap_mode, tr("Filter", "Filtrer")),
+        (layout.selector_remap, remap_mode, tr("Remap", "Remapper")),
+    ] {
+        let Some(canvas_rect) = rect_opt else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, canvas_rect);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let (fill, border, text_color) = if selected {
+            (blue_fill, blue_border, blue)
+        } else {
+            (PANEL_BG, Color32::from_rgb(92, 92, 98), TEXT_COLOR)
+        };
+        painter.rect_filled(screen, corner_radius(zoom, 5.0), fill);
+        painter.rect_stroke(
+            screen,
+            corner_radius(zoom, 5.0),
+            Stroke::new(1.0f32, border),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            screen.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional((10.5 * zoom).max(1.0)),
+            text_color,
+        );
+    }
+
+    if !remap_mode {
+        // Allowed channels summary + Tous / Aucun links.
+        let mask = control.channel_mask();
+        let allowed = if mask == u16::MAX {
+            tr("All", "Tous").to_string()
+        } else if mask == 0 {
+            tr("None", "Aucun").to_string()
+        } else {
+            (0..16usize)
+                .filter(|channel| mask & (1u16 << channel) != 0)
+                .map(|channel| (channel + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let label = tr_fmt!(
+            "Allowed channels: {}",
+            "Canaux autorisés : {}",
+            allowed
+        );
+        painter.text(
+            to_screen(origin, view, pos2(content.min.x, y0 + 51.0)),
+            Align2::LEFT_CENTER,
+            label,
+            font_label.clone(),
+            TEXT_COLOR,
+        );
+        for (rect_opt, text) in [
+            (layout.selector_all, tr("All", "Tous")),
+            (layout.selector_none, tr("None", "Aucun")),
+        ] {
+            let Some(canvas_rect) = rect_opt else {
+                continue;
+            };
+            let screen = rect_to_screen(origin, view, canvas_rect);
+            painter.text(
+                screen.center(),
+                Align2::CENTER_CENTER,
+                text,
+                font_label.clone(),
+                link_blue,
+            );
+        }
+        if let (Some(all), Some(none)) = (layout.selector_all, layout.selector_none) {
+            let all_screen = rect_to_screen(origin, view, all);
+            let none_screen = rect_to_screen(origin, view, none);
+            painter.text(
+                pos2((all_screen.max.x + none_screen.min.x) * 0.5, all_screen.center().y),
+                Align2::CENTER_CENTER,
+                "·",
+                font_label.clone(),
+                link_blue,
+            );
+        }
+        // Channel buttons.
+        for (channel, button_rect) in &layout.channel_buttons {
+            let screen = rect_to_screen(origin, view, *button_rect);
+            if screen.width() < 3.0 || screen.height() < 3.0 {
+                continue;
+            }
+            let active = mask & (1u16 << (*channel).min(15)) != 0;
+            let (fill, border, text_color) = if active {
+                (blue_fill, blue_border, blue)
+            } else {
+                (
+                    Color32::from_rgb(24, 24, 26),
+                    Color32::from_rgb(78, 78, 84),
+                    Color32::from_rgb(165, 165, 172),
+                )
+            };
+            painter.rect_filled(screen, corner_radius(zoom, 4.0), fill);
+            painter.rect_stroke(
+                screen,
+                corner_radius(zoom, 4.0),
+                Stroke::new(1.0f32, border),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                screen.center(),
+                Align2::CENTER_CENTER,
+                format!("{}", channel + 1),
+                FontId::proportional((10.0 * zoom).max(1.0)),
+                text_color,
+            );
+        }
+    } else {
+        // Remap mode: From / To labels, field frames and chevron.
+        for (rect_opt, label) in [
+            (layout.selector_from, tr("From", "Depuis")),
+            (layout.selector_to, tr("To", "Vers")),
+        ] {
+            let Some(canvas_rect) = rect_opt else {
+                continue;
+            };
+            let screen = rect_to_screen(origin, view, canvas_rect);
+            paint_splitter_field_frame(painter, screen, zoom);
+            painter.text(
+                pos2(screen.min.x, screen.min.y - 4.0 * view.zoom),
+                Align2::LEFT_BOTTOM,
+                label,
+                font_small.clone(),
+                TEXT_DIM,
+            );
+        }
+        if let (Some(from), Some(to)) = (layout.selector_from, layout.selector_to) {
+            let from_screen = rect_to_screen(origin, view, from);
+            let to_screen = rect_to_screen(origin, view, to);
+            paint_chevron_right(
+                painter,
+                pos2(
+                    (from_screen.max.x + to_screen.min.x) * 0.5,
+                    from_screen.center().y,
+                ),
+                8.0 * view.zoom,
+                TEXT_COLOR,
+                (1.2 * view.zoom).max(1.0),
+            );
         }
     }
 }
@@ -8086,13 +8385,14 @@ fn paint_node(
                 );
             }
             if kind == ModuleKind::MidiChannelSelector {
-                let y = content_canvas.min.y + 34.0;
-                label_painter.text(
-                    to_screen(origin, view, pos2(content_canvas.min.x, y)),
-                    Align2::LEFT_CENTER,
-                    tr("Allowed channels (Filter mode)", "Canaux autorisés (mode Filtrer)"),
-                    FontId::proportional((8.5 * zoom).max(1.0)),
-                    TEXT_DIM,
+                paint_midi_channel_selector_panel(
+                    &label_painter,
+                    origin,
+                    view,
+                    zoom,
+                    control,
+                    &module_layout,
+                    content_canvas,
                 );
             } else if kind == ModuleKind::MidiSplitter {
                 paint_midi_splitter_panel(
@@ -13711,29 +14011,208 @@ fn draw_module_controls(
     if kind == ModuleKind::MidiChannelSelector {
         let mut module_state = control.state();
         let mut changed = false;
-        for (channel, button_rect) in &layout.channel_buttons {
-            let screen = rect_to_screen(origin, view, *button_rect);
+        let remap_mode = module_state.parameter(1) >= 0.5;
+
+        // Mode buttons: Filter / Remap.
+        for (rect_opt, target_remap, tooltip) in [
+            (
+                layout.selector_filter,
+                false,
+                tr(
+                    "Filter mode: keep only the checked channels",
+                    "Mode Filtrer : ne garder que les canaux cochés",
+                ),
+            ),
+            (
+                layout.selector_remap,
+                true,
+                tr(
+                    "Remap mode: map one channel to another",
+                    "Mode Remapper : envoyer un canal vers un autre",
+                ),
+            ),
+        ] {
+            let Some(canvas_rect) = rect_opt else {
+                continue;
+            };
+            let screen = rect_to_screen(origin, view, canvas_rect);
             if screen.width() < 3.0 || screen.height() < 3.0 {
                 continue;
             }
-            let bit = 1u16 << (*channel).min(15);
-            let active = module_state.channel_mask & bit != 0;
-            let response = ui.put(
+            let response = ui.interact(
                 screen,
-                egui::Button::new(
-                    egui::RichText::new(format!("{}", *channel + 1)).small(),
-                )
-                .selected(active),
+                Id::new(("midi_selector_mode", node.id, target_remap)),
+                Sense::click(),
             );
-            if pointer_over_overlay {
-                continue;
+            if !pointer_over_overlay && response.clicked() && target_remap != remap_mode {
+                commit_module_parameter_edit(
+                    graph,
+                    shared,
+                    node.id,
+                    control,
+                    state,
+                    host_sync,
+                    1,
+                    if target_remap { 1.0 } else { 0.0 },
+                );
             }
-            if response.clicked() {
-                module_state.channel_mask ^= bit;
-                changed = true;
-            }
-            let _ = response.on_hover_text(tr_fmt!("MIDI channel {}", "Canal MIDI {}", *channel + 1));
+            let _ = response.on_hover_text(tooltip);
         }
+
+        if !remap_mode {
+            // "Tous" / "Aucun" shortcuts.
+            for (rect_opt, is_all, tooltip) in [
+                (
+                    layout.selector_all,
+                    true,
+                    tr("Allow all 16 channels", "Autoriser les 16 canaux"),
+                ),
+                (
+                    layout.selector_none,
+                    false,
+                    tr("Allow no channel", "N'autoriser aucun canal"),
+                ),
+            ] {
+                let Some(canvas_rect) = rect_opt else {
+                    continue;
+                };
+                let screen = rect_to_screen(origin, view, canvas_rect);
+                if screen.width() < 3.0 || screen.height() < 3.0 {
+                    continue;
+                }
+                let response = ui.interact(
+                    screen,
+                    Id::new(("midi_selector_mask_link", node.id, is_all)),
+                    Sense::click(),
+                );
+                let new_mask = if is_all { u16::MAX } else { 0 };
+                if !pointer_over_overlay
+                    && response.clicked()
+                    && module_state.channel_mask != new_mask
+                {
+                    module_state.channel_mask = new_mask;
+                    changed = true;
+                }
+                let _ = response.on_hover_text(tooltip);
+            }
+            // Channel grid.
+            for (channel, button_rect) in &layout.channel_buttons {
+                let screen = rect_to_screen(origin, view, *button_rect);
+                if screen.width() < 3.0 || screen.height() < 3.0 {
+                    continue;
+                }
+                let response = ui.interact(
+                    screen,
+                    Id::new(("midi_selector_channel", node.id, channel)),
+                    Sense::click(),
+                );
+                if !pointer_over_overlay && response.clicked() {
+                    let bit = 1u16 << (*channel).min(15);
+                    module_state.channel_mask ^= bit;
+                    changed = true;
+                }
+                let _ = response.on_hover_text(tr_fmt!(
+                    "MIDI channel {}",
+                    "Canal MIDI {}",
+                    *channel + 1
+                ));
+            }
+        } else {
+            // Source and destination channel dropdowns.
+            for (rect_opt, id, tooltip) in [
+                (
+                    layout.selector_from,
+                    2u32,
+                    tr("Input channel to remap", "Canal d'entrée à remapper"),
+                ),
+                (
+                    layout.selector_to,
+                    3u32,
+                    tr("Channel sent instead", "Canal envoyé à la place"),
+                ),
+            ] {
+                let Some(canvas_rect) = rect_opt else {
+                    continue;
+                };
+                let screen = rect_to_screen(origin, view, canvas_rect);
+                if screen.width() < 8.0 || screen.height() < 4.0 {
+                    continue;
+                }
+                let Some(descriptor) =
+                    module_parameter_descriptor(ModuleKind::MidiChannelSelector, id)
+                else {
+                    continue;
+                };
+                let current = control.parameter(id);
+                let current_index = descriptor
+                    .normalized_to_plain(current)
+                    .round()
+                    .clamp(0.0, 15.0) as usize;
+                let mut chosen = current_index;
+                let mut choice_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("midi_selector_dropdown_ui", node.id, id))
+                        .max_rect(screen)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
+                choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
+                choice_ui.spacing_mut().button_padding =
+                    vec2((7.0 * view.zoom).max(0.5), (0.0 * view.zoom).max(0.0));
+                choice_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                let response = choice_ui
+                    .add_enabled_ui(!pointer_over_overlay, |ui| {
+                        egui::ComboBox::from_id_salt(("midi_selector_dropdown", node.id, id))
+                            .selected_text(
+                                egui::RichText::new(tr_fmt!(
+                                    "Channel {}",
+                                    "Canal {}",
+                                    current_index + 1
+                                ))
+                                .size((10.5 * view.zoom).max(1.0))
+                                .color(TEXT_COLOR),
+                            )
+                            .width(screen.width().max(1.0))
+                            .height(300.0)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(150.0);
+                                for index in 0..16usize {
+                                    if ui
+                                        .selectable_label(
+                                            index == current_index,
+                                            tr_fmt!(
+                                                "Channel {}",
+                                                "Canal {}",
+                                                index + 1
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = index;
+                                    }
+                                }
+                            })
+                            .response
+                    })
+                    .inner;
+                let _ = response.on_hover_text(tooltip);
+                if !pointer_over_overlay && chosen != current_index {
+                    let value = descriptor.plain_to_normalized(chosen as f64);
+                    commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        id,
+                        value,
+                    );
+                }
+            }
+        }
+
         if changed {
             control.set_channel_mask(module_state.channel_mask);
             shared.request_set_module_state(node.id, module_state);
@@ -13782,6 +14261,28 @@ fn draw_module_controls(
                     "Click to rename this output",
                     "Cliquez pour renommer cette sortie",
                 ));
+            }
+
+            if let Some(remove_canvas) = rule_layout.remove {
+                let screen = rect_to_screen(origin, view, remove_canvas);
+                if screen.width() >= 3.0 && screen.height() >= 3.0 {
+                    let response = ui.interact(
+                        screen,
+                        Id::new(("midi_splitter_remove", node.id, rule_index)),
+                        Sense::click(),
+                    );
+                    if !pointer_over_overlay && response.clicked() {
+                        rule.enabled = false;
+                        rule_changed = true;
+                    }
+                    let _ = response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tr_fmt!(
+                            "Remove output {}",
+                            "Supprimer la sortie {}",
+                            rule_index + 1
+                        ));
+                }
             }
 
             let (default_key_min, default_key_max) = match rule_index {
@@ -14012,6 +14513,7 @@ fn draw_module_controls(
                 choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
                 choice_ui.spacing_mut().button_padding =
                     vec2((6.0 * view.zoom).max(0.5), (0.0 * view.zoom).max(0.0));
+                choice_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 choice_ui.add_enabled_ui(!pointer_over_overlay, |ui| {
                     egui::ComboBox::from_id_salt(("midi_splitter_rest", node.id))
                         .selected_text(
@@ -30345,6 +30847,24 @@ mod tests {
                         "splitter control {rect:?} outside content {content:?}"
                     );
                 }
+                if let Some(remove) = rule_layout.remove {
+                    assert!(content.contains_rect(remove), "splitter remove button out of card");
+                }
+            }
+            for rect in layout
+                .selector_filter
+                .iter()
+                .chain(layout.selector_remap.iter())
+                .chain(layout.selector_all.iter())
+                .chain(layout.selector_none.iter())
+                .chain(layout.selector_from.iter())
+                .chain(layout.selector_to.iter())
+                .chain(layout.channel_buttons.iter().map(|(_, rect)| rect))
+            {
+                assert!(
+                    content.contains_rect(*rect),
+                    "selector control {rect:?} outside content {content:?}"
+                );
             }
             for rect in layout
                 .splitter_add

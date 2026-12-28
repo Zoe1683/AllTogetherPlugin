@@ -210,13 +210,16 @@ their settings from macros, the matrix and modulators.
 
 ### MIDI tools
 
-- **MIDI Channel Selector**: keeps selected MIDI channels or moves them to another channel.
+- **MIDI Channel Selector**: shows the last MIDI channel received. Two mode buttons switch between
+  Filter (pick the allowed channels in a grid, with All / None shortcuts) and Remap (choose a
+  "From" channel and a "To" channel in two dropdowns).
 - **MIDI Splitter**: splits MIDI notes between up to 4 outputs. A colored bar shows each output's
   note range, and the header shows the last input note and its velocity. Each output has a
-  renameable label, a note range, a velocity range, toggles for Notes / CC / PB messages and a
-  channel selector. "+ Add an output" shows the next output. The "Unrouted notes" menu chooses
-  whether unmatched notes are ignored or sent to a 5th "rest" output. A Note Off always follows the
-  route of its Note On, even if the rules change while the note is held.
+  renameable label (default "Output"), a note range, a velocity range, toggles for Notes / CC / PB
+  messages and a channel selector, plus a × button to remove it (the last output stays). "+ Add an
+  output" shows the next output. The "Unrouted notes" menu chooses whether unmatched notes are
+  ignored or sent to a 5th "rest" output. A Note Off always follows the route of its Note On, even
+  if the rules change while the note is held.
 - **Transpose / velocity**: transposes notes in semitones and octaves, limits their range and applies
   a velocity curve.
 - **Arpeggiator**: turns a held chord into an arpeggio. It offers many note and octave orders,

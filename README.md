@@ -446,14 +446,17 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   - allocation-free, lock-free stereo processing, preallocated-state low-pass bass extraction filter
     and DC filter; v10 and earlier projects keep their old phase-inversion setting by applying it to
     both channels.
-- **MIDI Channel Selector**: filter mode (channels 1 to 16 checked) or remap mode (input channel to
-  output channel).
+- **MIDI Channel Selector**: header monitor shows the last received MIDI channel; Filter / Remap
+  mode buttons switch between a filter view (allowed-channel summary, All / None shortcuts and an
+  8x2 grid of channels 1 to 16) and a remap view (From / To channel dropdowns with a chevron).
 - **MIDI Splitter**: 1 input and up to 4 visible outputs (colored note-range bar, live input note
-  and velocity monitor; each output has an editable name, note range with note names, velocity
-  range, Notes / CC / PB message toggles and a channel dropdown with an All-channels shortcut). The
-  "+ Add an output" button reveals the next output up to 4, and the "Unrouted notes" dropdown either
-  ignores unmatched events or sends them to MIDI output 5 (rest output). A NoteOff always follows
-  the output of its NoteOn even if the rules change while the note is held.
+  and velocity monitor; each output has an editable name that defaults to "Output", note range with
+  note names, velocity range separated by a chevron, Notes / CC / PB message toggles and a channel
+  dropdown with an All-channels shortcut). The "+ Add an output" button reveals the next output up
+  to 4, each row has a small × button to remove its output (the last remaining output cannot be
+  removed), and the "Unrouted notes" dropdown either ignores unmatched events or sends them to MIDI
+  output 5 (rest output). A NoteOff always follows the output of its NoteOn even if the rules change
+  while the note is held.
 - **Transpose / velocity**: transposition in semitones and octaves, note limits and velocity curve.
 - **Arpeggiator**: MIDI module (1 input, 1 output), wide panel inspired by RandARP on a gray
   background:

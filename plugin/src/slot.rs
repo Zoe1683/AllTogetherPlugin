@@ -2343,7 +2343,7 @@ pub(crate) fn module_node_size_for(kind: ModuleKind, splitter_outputs: usize) ->
         ModuleKind::Utility => (344.0, 300.0),
         ModuleKind::MidSideSplitter => (260.0, 196.0),
         ModuleKind::AudioSidechain => (290.0, 196.0),
-        ModuleKind::MidiChannelSelector => (310.0, 218.0),
+        ModuleKind::MidiChannelSelector => (380.0, 190.0),
         ModuleKind::MidiSplitter => (
             700.0,
             210.0 + 38.0 * splitter_outputs.clamp(1, MODULE_SPLITTER_RULE_COUNT) as f32,
