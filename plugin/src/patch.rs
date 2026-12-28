@@ -210,6 +210,9 @@ pub struct SavedModule {
     /// MIDI splitter "reste" output enabled.
     #[serde(default)]
     pub splitter_rest_enabled: bool,
+    /// User-visible names of the MIDI splitter outputs (empty = default labels).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splitter_names: Vec<String>,
     /// Programmable step values (`0..=1`, up to `MODULE_SEQUENCER_MAX_STEPS`) of the step
     /// sequencer. Empty for other modules and older patches (default pattern is used).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -579,6 +582,7 @@ mod tests {
                         channel_mask: u16::MAX,
                         splitter_rules: Vec::new(),
                         splitter_rest_enabled: false,
+                        splitter_names: Vec::new(),
                         sequencer_steps: Vec::new(),
                         wavetable: String::new(),
                         fm_wavetables: Vec::new(),

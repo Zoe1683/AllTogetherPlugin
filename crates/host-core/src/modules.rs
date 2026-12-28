@@ -4943,6 +4943,8 @@ pub struct ModuleState {
     pub splitter_rules: [SplitterRule; MODULE_SPLITTER_RULE_COUNT],
     /// MIDI splitter rest output enabled.
     pub splitter_rest_enabled: bool,
+    /// User-visible names of the 4 MIDI splitter outputs (empty = default label).
+    pub splitter_names: [String; MODULE_SPLITTER_RULE_COUNT],
     /// Programmable step values of the step sequencer (`0..=1`).
     pub sequencer_steps: [f32; MODULE_SEQUENCER_MAX_STEPS],
     /// Wavetable key of the wavetable generator (relative built-in path or absolute user path).
@@ -4976,6 +4978,16 @@ impl ModuleState {
             rules[2].enabled = false;
             rules[3].enabled = false;
         }
+        let splitter_names = if kind == ModuleKind::MidiSplitter {
+            [
+                "Basse".to_string(),
+                "Lead".to_string(),
+                String::new(),
+                String::new(),
+            ]
+        } else {
+            std::array::from_fn(|_| String::new())
+        };
         let sequencer_steps = std::array::from_fn(|index| {
             if kind == ModuleKind::StepSequencer {
                 step_sequencer_default_step(index)
@@ -4999,6 +5011,7 @@ impl ModuleState {
             channel_mask: u16::MAX,
             splitter_rules: rules,
             splitter_rest_enabled: false,
+            splitter_names,
             sequencer_steps,
             wavetable,
             fm_wavetables,
@@ -5031,6 +5044,13 @@ impl ModuleState {
             // The exposed "Rest output enabled" parameter is the single source of truth; the
             // boolean mirrors it for the UI and older saved payloads.
             self.splitter_rest_enabled = self.params.first().copied().unwrap_or(0.0) >= 0.5;
+            for name in &mut self.splitter_names {
+                *name = name.trim().chars().take(24).collect();
+            }
+        } else {
+            for name in &mut self.splitter_names {
+                name.clear();
+            }
         }
         if self.kind == ModuleKind::Wavetable && self.wavetable.trim().is_empty() {
             self.wavetable = wavetable::DEFAULT_WAVETABLE_KEY.to_string();
@@ -5232,6 +5252,11 @@ pub struct ModuleControl {
     channel_mask: AtomicU32,
     splitter_rules: [SplitterRuleAtomics; MODULE_SPLITTER_RULE_COUNT],
     splitter_rest_enabled: AtomicBool,
+    /// User-visible output names of the MIDI splitter (UI/loader threads only).
+    splitter_names: Mutex<[String; MODULE_SPLITTER_RULE_COUNT]>,
+    /// Last MIDI note seen on the splitter input (u32::MAX = none) and its velocity 0..=127.
+    splitter_input_note: AtomicU32,
+    splitter_input_velocity: AtomicU32,
     sequencer_steps: [AtomicU32; MODULE_SEQUENCER_MAX_STEPS],
     /// Selected wavetable key for wavetable generator modules (loader/UI threads only).
     wavetable: Mutex<String>,
@@ -5324,6 +5349,9 @@ impl ModuleControl {
             channel_mask: AtomicU32::new(u32::from(state.channel_mask)),
             splitter_rules,
             splitter_rest_enabled: AtomicBool::new(state.splitter_rest_enabled),
+            splitter_names: Mutex::new(state.splitter_names.clone()),
+            splitter_input_note: AtomicU32::new(u32::MAX),
+            splitter_input_velocity: AtomicU32::new(0),
             sequencer_steps,
             wavetable: Mutex::new(state.wavetable.clone()),
             fm_wavetables: Mutex::new(state.fm_wavetables.clone()),
@@ -5453,6 +5481,35 @@ impl ModuleControl {
         if let Some(slot) = self.splitter_rules.get(index) {
             slot.set(rule);
         }
+    }
+
+    /// User-visible names of the 4 MIDI splitter outputs (UI/loader threads only).
+    pub fn splitter_names(&self) -> [String; MODULE_SPLITTER_RULE_COUNT] {
+        self.splitter_names
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// Last MIDI note and velocity (0..=127) received by the splitter, if any.
+    pub fn splitter_input_monitor(&self) -> Option<(u8, u8)> {
+        let note = self.splitter_input_note.load(Ordering::Acquire);
+        if note == u32::MAX {
+            None
+        } else {
+            Some((
+                note.min(127) as u8,
+                self.splitter_input_velocity.load(Ordering::Acquire).min(127) as u8,
+            ))
+        }
+    }
+
+    /// Audio thread: records the last note/velocity seen on the splitter input.
+    pub fn set_splitter_input_monitor(&self, note: u8, velocity: u8) {
+        self.splitter_input_note
+            .store(u32::from(note.min(127)), Ordering::Release);
+        self.splitter_input_velocity
+            .store(u32::from(velocity.min(127)), Ordering::Release);
     }
 
     pub fn splitter_rest_enabled(&self) -> bool {
@@ -5740,6 +5797,7 @@ impl ModuleControl {
             channel_mask: self.channel_mask(),
             splitter_rules,
             splitter_rest_enabled,
+            splitter_names: self.splitter_names(),
             sequencer_steps,
             wavetable: self.wavetable_path(),
             fm_wavetables: self.fm_wavetable_paths(),
@@ -5782,6 +5840,9 @@ impl ModuleControl {
         }
         self.splitter_rest_enabled
             .store(state.splitter_rest_enabled, Ordering::Release);
+        if let Ok(mut names) = self.splitter_names.lock() {
+            *names = state.splitter_names.clone();
+        }
         for (index, slot) in self.sequencer_steps.iter().enumerate() {
             let value = sanitize_normalized(state.sequencer_steps[index]);
             slot.store(value.to_bits(), Ordering::Release);
@@ -7802,6 +7863,13 @@ impl BuiltinModule for MidiSplitterModule {
                     velocity,
                     ..
                 } if velocity > 0.0 => {
+                    let velocity_byte = if velocity.is_finite() {
+                        (velocity.clamp(0.0, 1.0) * 127.0).round() as u8
+                    } else {
+                        0
+                    };
+                    self.control
+                        .set_splitter_input_monitor(key.min(127), velocity_byte);
                     let mask = self.route_mask(&rules, rest_enabled, &event);
                     self.store_route(channel, key, mask);
                     Self::push_to_outputs(outputs, mask, event);
@@ -14086,6 +14154,7 @@ mod tests {
         ));
         assert_eq!(midi_out[0].len(), 1);
         assert!(midi_out[1].is_empty());
+        assert_eq!(control.splitter_input_monitor(), Some((48, 102)));
 
         // High note goes to output 1.
         let note_on_high = vec![MidiEvent::NoteOn {
@@ -14297,10 +14366,16 @@ mod tests {
             cc: false,
             pitch_bend: true,
         };
+        splitter.splitter_names[2] = "  Melody with a very long custom name  ".to_string();
         let control = ModuleControl::new(&splitter);
         let rule = control.splitter_rule(2);
         assert_eq!((rule.key_min, rule.key_max), (30, 40));
         assert_eq!((rule.velocity_min, rule.velocity_max), (20, 100));
+        let names = control.state().splitter_names;
+        assert_eq!(names[0], "Basse");
+        assert_eq!(names[1], "Lead");
+        assert_eq!(names[2].chars().count(), 24);
+        assert!(names[2].starts_with("Melody"));
     }
 
     #[test]

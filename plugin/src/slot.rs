@@ -2320,13 +2320,21 @@ fn plan_node_footprint(node: &PlanNode) -> (f32, f32) {
                 + layout_port_strip_height(output_count);
             (width, height)
         }
-        PlanKind::Module(module) => module_node_size(module.kind),
+        PlanKind::Module(module) => module_node_size_for(
+            module.kind,
+            module
+                .state
+                .splitter_rules
+                .iter()
+                .filter(|rule| rule.enabled)
+                .count(),
+        ),
     }
 }
 
 /// Card footprint (width, height) in canvas units of a built-in module node. Shared with the UI
 /// node layout so loader-side overlap avoidance matches the painted card exactly.
-pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
+pub(crate) fn module_node_size_for(kind: ModuleKind, splitter_outputs: usize) -> (f32, f32) {
     match kind {
         ModuleKind::Lfo => (260.0, 328.0),
         ModuleKind::Envelope => (300.0, 246.0),
@@ -2336,7 +2344,10 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::MidSideSplitter => (260.0, 196.0),
         ModuleKind::AudioSidechain => (290.0, 196.0),
         ModuleKind::MidiChannelSelector => (310.0, 218.0),
-        ModuleKind::MidiSplitter => (400.0, 360.0),
+        ModuleKind::MidiSplitter => (
+            700.0,
+            210.0 + 38.0 * splitter_outputs.clamp(1, MODULE_SPLITTER_RULE_COUNT) as f32,
+        ),
         ModuleKind::MidiTransposeVelocity => (300.0, 238.0),
         ModuleKind::Arp => (584.0, 236.0),
         ModuleKind::Wavetable => (360.0, 900.0),
@@ -2601,6 +2612,16 @@ impl ModulePlan {
                 *rest = 1.0;
             }
         }
+        if kind == ModuleKind::MidiSplitter && !saved.splitter_names.is_empty() {
+            for (index, name) in saved
+                .splitter_names
+                .iter()
+                .take(MODULE_SPLITTER_RULE_COUNT)
+                .enumerate()
+            {
+                state.splitter_names[index] = name.clone();
+            }
+        }
         for (index, rule) in saved
             .splitter_rules
             .iter()
@@ -2647,6 +2668,11 @@ impl ModulePlan {
                 })
                 .collect(),
             splitter_rest_enabled: state.splitter_rest_enabled,
+            splitter_names: if self.kind == ModuleKind::MidiSplitter {
+                state.splitter_names.to_vec()
+            } else {
+                Vec::new()
+            },
             sequencer_steps: if self.kind == ModuleKind::StepSequencer {
                 state.sequencer_steps.to_vec()
             } else {
@@ -8169,6 +8195,7 @@ mod tests {
                     channel_mask: u16::MAX,
                     splitter_rules: Vec::new(),
                     splitter_rest_enabled: false,
+                    splitter_names: Vec::new(),
                     sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     fm_wavetables: Vec::new(),
@@ -8213,6 +8240,7 @@ mod tests {
                 channel_mask: u16::MAX,
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
+                splitter_names: Vec::new(),
                 sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     fm_wavetables: Vec::new(),
@@ -8257,6 +8285,7 @@ mod tests {
                         channel_mask: u16::MAX,
                         splitter_rules: Vec::new(),
                         splitter_rest_enabled: false,
+                        splitter_names: Vec::new(),
                         sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     fm_wavetables: Vec::new(),
@@ -8309,6 +8338,7 @@ mod tests {
                     channel_mask: u16::MAX,
                     splitter_rules: Vec::new(),
                     splitter_rest_enabled: false,
+                    splitter_names: Vec::new(),
                     sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     fm_wavetables: Vec::new(),
@@ -11867,6 +11897,7 @@ mod tests {
                 channel_mask: u16::MAX,
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
+                splitter_names: Vec::new(),
                 sequencer_steps: Vec::new(),
                 wavetable: String::new(),
                 fm_wavetables: Vec::new(),
@@ -11922,6 +11953,7 @@ mod tests {
                 channel_mask: u16::MAX,
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
+                splitter_names: Vec::new(),
                 sequencer_steps: Vec::new(),
                 wavetable: String::new(),
                 fm_wavetables: Vec::new(),
@@ -12009,6 +12041,7 @@ mod tests {
                 channel_mask: u16::MAX,
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
+                splitter_names: Vec::new(),
                 sequencer_steps: Vec::new(),
                 wavetable: String::new(),
                 fm_wavetables: Vec::new(),
@@ -12074,6 +12107,7 @@ mod tests {
                 channel_mask: u16::MAX,
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
+                splitter_names: Vec::new(),
                 sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     fm_wavetables: Vec::new(),
@@ -12124,6 +12158,7 @@ mod tests {
                 channel_mask: u16::MAX,
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
+                splitter_names: Vec::new(),
                 sequencer_steps: steps.clone(),
                 wavetable: String::new(),
                 fm_wavetables: Vec::new(),

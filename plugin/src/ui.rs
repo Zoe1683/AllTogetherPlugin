@@ -37,7 +37,8 @@ use host_core::modules::{
     fm_operator_waveform_id, fm_operator_waveform_sample, fm_operator_wt_pos_id,
     is_aftertouch_source_id,
     is_midi_cc_source_id, is_modulator_source_id, lfo_polarity_output, midi_cc_source_controller,
-    midi_cc_source_id, module_parameter_descriptor, modulator_source_id, modulator_source_node,
+    midi_cc_source_id, midi_note_name, module_parameter_descriptor, modulator_source_id,
+    modulator_source_node,
     ModuleControl, ModuleKind, ModuleParamDescriptor, ModuleParamFormat, FM_ALGORITHMS,
     FM_ALGORITHM_COUNT, FM_CUSTOM_ALGORITHM_INDEX, FM_OPERATOR_COUNT, FM_OP_ATTACK, FM_OP_DECAY,
     FM_OP_FINE, FM_OP_LEVEL, FM_OP_RATIO, FM_OP_RELEASE, FM_OP_SUSTAIN, FM_PARAM_ALGORITHM,
@@ -57,7 +58,7 @@ use crate::presets::{self, PresetEntry};
 use crate::scanner::{ScanController, ScanSnapshot};
 use crate::shortcuts::{ShortcutBridge, TextInputBridge, TextInputEvent, TextInputKey};
 use crate::slot::{
-    module_node_size, sanitize_patch_title, GraphInfo, HostedEditLog, MacroInfo, MacroParamInfo,
+    module_node_size_for, sanitize_patch_title, GraphInfo, HostedEditLog, MacroInfo, MacroParamInfo,
     NodeStatus, SlotShared, SlotStatus, EXPOSED_PARAMETER_COUNT, MACRO_COLOR_PALETTE,
     MAX_MIXER_LANES,
 };
@@ -1821,9 +1822,14 @@ fn node_size_for(node: &NodeStatus, outputs_hidden: bool, collapsed: bool) -> Ve
             )
         }
         NodeKind::Module => {
+            let splitter_outputs = node
+                .module
+                .as_ref()
+                .map(|control| midi_splitter_visible_rules(control).len())
+                .unwrap_or(2);
             let (width, height) = node
                 .module_kind
-                .map(module_node_size)
+                .map(|kind| module_node_size_for(kind, splitter_outputs))
                 .unwrap_or((280.0, 180.0));
             if collapsed {
                 let (input_strip, output_strip, _) = plugin_port_layout_metrics(node, false);
@@ -1944,15 +1950,77 @@ fn module_content_rect(node: &NodeStatus, rect: Rect) -> Rect {
 }
 
 struct SplitterRuleLayout {
-    enabled: Rect,
-    key_min: Rect,
-    key_max: Rect,
+    index: usize,
+    output: Rect,
+    name: Rect,
+    notes: Rect,
+    notes_min: Rect,
+    notes_max: Rect,
+    velocity: Rect,
     velocity_min: Rect,
     velocity_max: Rect,
-    notes: Rect,
-    cc: Rect,
-    pitch_bend: Rect,
-    channels: Vec<Rect>,
+    messages: Rect,
+    message_notes: Rect,
+    message_cc: Rect,
+    message_pb: Rect,
+    channels: Rect,
+}
+
+/// Light segment fill and saturated row bar colors of the four MIDI splitter outputs.
+const MIDI_SPLITTER_OUTPUT_COLORS: [(Color32, Color32); MODULE_SPLITTER_RULE_COUNT] = [
+    (
+        Color32::from_rgb(186, 214, 247),
+        Color32::from_rgb(59, 130, 246),
+    ),
+    (
+        Color32::from_rgb(178, 230, 204),
+        Color32::from_rgb(34, 197, 132),
+    ),
+    (
+        Color32::from_rgb(255, 215, 166),
+        Color32::from_rgb(245, 130, 32),
+    ),
+    (
+        Color32::from_rgb(229, 196, 255),
+        Color32::from_rgb(168, 85, 247),
+    ),
+];
+const MIDI_SPLITTER_TEXT_ON_FILL: Color32 = Color32::from_rgb(20, 26, 34);
+const MIDI_SPLITTER_FIELD_BG: Color32 = Color32::from_rgb(30, 30, 32);
+const MIDI_SPLITTER_FIELD_BORDER: Color32 = Color32::from_rgb(88, 88, 94);
+const MIDI_SPLITTER_ROW_HEIGHT: f32 = 30.0;
+const MIDI_SPLITTER_ROW_STEP: f32 = 38.0;
+
+/// Enabled MIDI splitter rule indices in display order (falls back to output 1 when all are off).
+fn midi_splitter_visible_rules(control: &ModuleControl) -> Vec<usize> {
+    let visible: Vec<usize> = (0..MODULE_SPLITTER_RULE_COUNT)
+        .filter(|index| control.splitter_rule(*index).enabled)
+        .collect();
+    if visible.is_empty() {
+        vec![0]
+    } else {
+        visible
+    }
+}
+
+fn splitter_output_default_name(index: usize) -> String {
+    match index {
+        0 => tr("Bass", "Basse").to_string(),
+        1 => tr("Lead", "Lead").to_string(),
+        _ => tr_fmt!("Output {}", "Sortie {}", index + 1),
+    }
+}
+
+fn splitter_output_name(names: &[String; MODULE_SPLITTER_RULE_COUNT], index: usize) -> String {
+    let name = names
+        .get(index)
+        .map(|name| name.trim())
+        .unwrap_or("");
+    if name.is_empty() {
+        splitter_output_default_name(index)
+    } else {
+        name.to_string()
+    }
 }
 
 /// Timing mode of the LFO, matching the four icon buttons in the reference LFO panel.
@@ -2043,6 +2111,7 @@ struct ModuleControlLayout {
     channel_buttons: Vec<(u8, Rect)>,
     splitter_rules: Vec<SplitterRuleLayout>,
     splitter_rest: Option<Rect>,
+    splitter_add: Option<Rect>,
     wavetable_prev: Option<Rect>,
     wavetable_next: Option<Rect>,
     wavetable_select: Option<Rect>,
@@ -2167,7 +2236,7 @@ fn arp_knob_value_rect(knob: Rect) -> Rect {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout {
-    module_control_layout_for(kind, content, 0, false)
+    module_control_layout_for(kind, content, 0, false, &[0, 1])
 }
 
 /// Layout of a module card; `fm_operator` selects the operator shown in the FM Synth editor and
@@ -2178,6 +2247,7 @@ fn module_control_layout_for(
     content: Rect,
     fm_operator: usize,
     fm_wavetable: bool,
+    splitter_visible: &[usize],
 ) -> ModuleControlLayout {
     let x0 = content.min.x;
     let y0 = content.min.y;
@@ -2196,6 +2266,7 @@ fn module_control_layout_for(
         channel_buttons: Vec::new(),
         splitter_rules: Vec::new(),
         splitter_rest: None,
+        splitter_add: None,
         wavetable_prev: None,
         wavetable_next: None,
         wavetable_select: None,
@@ -2454,69 +2525,92 @@ fn module_control_layout_for(
             }
         }
         ModuleKind::MidiSplitter => {
-            for index in 0..MODULE_SPLITTER_RULE_COUNT {
-                let row_y = y0 + 12.0 + index as f32 * 44.0;
-                let enabled = Rect::from_min_max(
-                    pos2(x0, row_y),
-                    pos2(x0 + 26.0, row_y + 18.0),
+            // Header monitor, split bar (display), scale, table header, one row per enabled
+            // output and the bottom add-output / unrouted-notes controls.
+            layout.display = Some(Rect::from_min_max(
+                pos2(x0, y0 + 16.0),
+                pos2(x0 + w, y0 + 40.0),
+            ));
+            let visible: Vec<usize> = if splitter_visible.is_empty() {
+                vec![0]
+            } else {
+                splitter_visible.to_vec()
+            };
+            let rows_top = y0 + 82.0;
+            for (ordinal, rule_index) in visible.iter().copied().enumerate() {
+                let top = rows_top + ordinal as f32 * MIDI_SPLITTER_ROW_STEP;
+                let column = |a: f32, b: f32| {
+                    Rect::from_min_max(
+                        pos2(x0 + w * a, top),
+                        pos2(x0 + w * b, top + MIDI_SPLITTER_ROW_HEIGHT),
+                    )
+                };
+                let output = column(0.0, 0.16);
+                let name = Rect::from_min_max(
+                    pos2(x0 + w * 0.0 + 24.0, top + 3.0),
+                    pos2(x0 + w * 0.16 - 6.0, top + MIDI_SPLITTER_ROW_HEIGHT - 3.0),
                 );
-                let key_min = Rect::from_min_max(
-                    pos2(x0 + 30.0, row_y),
-                    pos2(x0 + 68.0, row_y + 18.0),
+                let notes = column(0.165, 0.405);
+                let velocity = column(0.42, 0.66);
+                let messages = column(0.675, 0.865);
+                let channels = column(0.88, 1.0);
+                let split_range = |rect: Rect| {
+                    let mid = rect.center().x;
+                    let inner_top = rect.min.y + 3.0;
+                    let inner_bottom = rect.max.y - 3.0;
+                    (
+                        Rect::from_min_max(
+                            pos2(rect.min.x + 4.0, inner_top),
+                            pos2(mid - 10.0, inner_bottom),
+                        ),
+                        Rect::from_min_max(
+                            pos2(mid + 10.0, inner_top),
+                            pos2(rect.max.x - 4.0, inner_bottom),
+                        ),
+                    )
+                };
+                let (notes_min, notes_max) = split_range(notes);
+                let (velocity_min, velocity_max) = split_range(velocity);
+                let msg_width = messages.width();
+                let inner_top = messages.min.y + 3.0;
+                let inner_bottom = messages.max.y - 3.0;
+                let message_notes = Rect::from_min_max(
+                    pos2(messages.min.x + 4.0, inner_top),
+                    pos2(messages.min.x + msg_width * 0.46, inner_bottom),
                 );
-                let key_max = Rect::from_min_max(
-                    pos2(x0 + 72.0, row_y),
-                    pos2(x0 + 110.0, row_y + 18.0),
+                let message_cc = Rect::from_min_max(
+                    pos2(messages.min.x + msg_width * 0.46, inner_top),
+                    pos2(messages.min.x + msg_width * 0.74, inner_bottom),
                 );
-                let velocity_min = Rect::from_min_max(
-                    pos2(x0 + 118.0, row_y),
-                    pos2(x0 + 156.0, row_y + 18.0),
+                let message_pb = Rect::from_min_max(
+                    pos2(messages.min.x + msg_width * 0.74, inner_top),
+                    pos2(messages.max.x - 4.0, inner_bottom),
                 );
-                let velocity_max = Rect::from_min_max(
-                    pos2(x0 + 160.0, row_y),
-                    pos2(x0 + 198.0, row_y + 18.0),
-                );
-                let notes = Rect::from_min_max(
-                    pos2(x0 + 206.0, row_y),
-                    pos2(x0 + 230.0, row_y + 18.0),
-                );
-                let cc = Rect::from_min_max(
-                    pos2(x0 + 233.0, row_y),
-                    pos2(x0 + 257.0, row_y + 18.0),
-                );
-                let pitch_bend = Rect::from_min_max(
-                    pos2(x0 + 260.0, row_y),
-                    pos2(x0 + 284.0, row_y + 18.0),
-                );
-                let channel_gap = 2.0f32;
-                let channel_w = 20.0f32;
-                let total = 16.0 * channel_w + 15.0 * channel_gap;
-                let start_x = x0 + ((w - total) * 0.5).max(0.0);
-                let mut channels = Vec::with_capacity(16);
-                for channel in 0..16usize {
-                    let left = start_x + channel as f32 * (channel_w + channel_gap);
-                    let top = row_y + 21.0;
-                    channels.push(Rect::from_min_max(
-                        pos2(left, top),
-                        pos2(left + channel_w, top + 17.0),
-                    ));
-                }
                 layout.splitter_rules.push(SplitterRuleLayout {
-                    enabled,
-                    key_min,
-                    key_max,
+                    index: rule_index,
+                    output,
+                    name,
+                    notes,
+                    notes_min,
+                    notes_max,
+                    velocity,
                     velocity_min,
                     velocity_max,
-                    notes,
-                    cc,
-                    pitch_bend,
+                    messages,
+                    message_notes,
+                    message_cc,
+                    message_pb,
                     channels,
                 });
             }
-            let rest_y = y0 + 12.0 + MODULE_SPLITTER_RULE_COUNT as f32 * 44.0 + 4.0;
+            let bottom_y = rows_top + visible.len() as f32 * MIDI_SPLITTER_ROW_STEP + 4.0;
+            layout.splitter_add = Some(Rect::from_min_max(
+                pos2(x0, bottom_y),
+                pos2(x0 + 176.0, bottom_y + 26.0),
+            ));
             layout.splitter_rest = Some(Rect::from_min_max(
-                pos2(x0, rest_y),
-                pos2(x0 + 150.0, rest_y + 20.0),
+                pos2(x0 + w - 250.0, bottom_y),
+                pos2(x0 + w, bottom_y + 26.0),
             ));
         }
         ModuleKind::MidiTransposeVelocity => {
@@ -6129,6 +6223,210 @@ fn paint_encephalogram_trace(
 /// curve/level, sidechain meter or filter frequency response). `display_canvas` is in canvas
 /// coordinates.
 #[allow(clippy::too_many_arguments)]
+fn paint_splitter_field_frame(
+    painter: &egui::Painter,
+    rect: Rect,
+    zoom: f32,
+) {
+    painter.rect_filled(
+        rect,
+        corner_radius(zoom, 4.0),
+        MIDI_SPLITTER_FIELD_BG,
+    );
+    painter.rect_stroke(
+        rect,
+        corner_radius(zoom, 4.0),
+        Stroke::new(1.0f32, MIDI_SPLITTER_FIELD_BORDER),
+        StrokeKind::Inside,
+    );
+}
+
+/// Paints the MIDI Splitter reference panel: input monitor, colored note-range bar, scale,
+/// column headers, row labels and field frames. Interactive widgets sit on top.
+#[allow(clippy::too_many_arguments)]
+fn paint_midi_splitter_panel(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    content: Rect,
+) {
+    let y0 = content.min.y;
+    let names = control.splitter_names();
+    let visible = midi_splitter_visible_rules(control);
+    let font_label = FontId::proportional((9.0 * zoom).max(1.0));
+    let font_small = FontId::proportional((8.5 * zoom).max(1.0));
+
+    // Input monitor, top right.
+    let monitor_text = match control.splitter_input_monitor() {
+        Some((note, velocity)) => tr_fmt!(
+            "Input ● {}, vel. {}",
+            "Entrée ● {}, vél. {}",
+            midi_note_name(i32::from(note)),
+            velocity
+        ),
+        None => tr("Input ● —", "Entrée ● —").to_string(),
+    };
+    painter.text(
+        to_screen(
+            origin,
+            view,
+            pos2(content.max.x - 2.0, y0 + 5.0),
+        ),
+        Align2::RIGHT_CENTER,
+        monitor_text,
+        font_label.clone(),
+        TEXT_DIM,
+    );
+
+    // Colored note-range split bar.
+    if let Some(bar_canvas) = layout.display {
+        let bar = rect_to_screen(origin, view, bar_canvas);
+        if bar.width() > 4.0 && bar.height() > 3.0 {
+            let clipped = painter.with_clip_rect(bar);
+            clipped.rect_filled(bar, corner_radius(zoom, 4.0), PANEL_BG);
+            for index in &visible {
+                let rule = control.splitter_rule(*index);
+                let (fill, _) = MIDI_SPLITTER_OUTPUT_COLORS
+                    [(*index).min(MODULE_SPLITTER_RULE_COUNT - 1)];
+                let x0 = bar.min.x
+                    + (f32::from(rule.key_min) / 128.0) * bar.width();
+                let x1 = bar.min.x
+                    + ((f32::from(rule.key_max) + 1.0) / 128.0) * bar.width();
+                let seg = Rect::from_min_max(
+                    pos2(x0 + 1.0 * zoom, bar.min.y),
+                    pos2(x1 - 1.0 * zoom, bar.max.y),
+                );
+                if seg.width() < 3.0 {
+                    continue;
+                }
+                painter.rect_filled(seg, corner_radius(zoom, 3.0), fill);
+                if seg.width() > 46.0 * zoom {
+                    let label = tr_fmt!(
+                        "Output {} · {}",
+                        "Sortie {} · {}",
+                        index + 1,
+                        splitter_output_name(&names, *index)
+                    );
+                    let seg_clipped = painter.with_clip_rect(seg);
+                    seg_clipped.text(
+                        seg.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        font_label.clone(),
+                        MIDI_SPLITTER_TEXT_ON_FILL,
+                    );
+                }
+            }
+        }
+        // Scale labels under the bar.
+        let scale_y = bar.max.y + 8.0 * zoom;
+        painter.text(
+            pos2(bar.min.x, scale_y),
+            Align2::LEFT_TOP,
+            midi_note_name(0),
+            font_small.clone(),
+            TEXT_MUTED,
+        );
+        painter.text(
+            pos2(bar.max.x, scale_y),
+            Align2::RIGHT_TOP,
+            midi_note_name(127),
+            font_small.clone(),
+            TEXT_MUTED,
+        );
+        let mut split_label: Option<String> = None;
+        for pair in visible.windows(2) {
+            let left = control.splitter_rule(pair[0]);
+            let right = control.splitter_rule(pair[1]);
+            if left.key_max < 127 && left.key_max + 1 == right.key_min {
+                split_label = Some(tr_fmt!(
+                    "Split point: {}",
+                    "Point de split: {}",
+                    midi_note_name(i32::from(right.key_min))
+                ));
+                break;
+            }
+        }
+        if let Some(label) = split_label {
+            painter.text(
+                pos2(bar.center().x, scale_y),
+                Align2::CENTER_TOP,
+                label,
+                font_small,
+                TEXT_MUTED,
+            );
+        }
+    }
+
+    // Column headers.
+    let header_y = y0 + 69.0;
+    let x0 = content.min.x;
+    let w = content.width();
+    for (fraction, label) in [
+        (0.0f32, tr("Output", "Sortie")),
+        (0.165, tr("Notes", "Notes")),
+        (0.42, tr("Velocity", "Vitesse")),
+        (0.675, tr("Messages", "Messages")),
+        (0.88, tr("Channels", "Canaux")),
+    ] {
+        painter.text(
+            to_screen(origin, view, pos2(x0 + w * fraction, header_y)),
+            Align2::LEFT_TOP,
+            label,
+            font_label.clone(),
+            TEXT_DIM,
+        );
+    }
+
+    // Row labels, color bars, field backgrounds and range arrows.
+    for rule_layout in &layout.splitter_rules {
+        let (_, bar_color) =
+            MIDI_SPLITTER_OUTPUT_COLORS[rule_layout.index.min(MODULE_SPLITTER_RULE_COUNT - 1)];
+        let output = rect_to_screen(origin, view, rule_layout.output);
+        let top = output.min.y + 6.0;
+        let bottom = output.max.y - 6.0;
+        painter.rect_filled(
+            Rect::from_min_max(pos2(output.min.x, top), pos2(output.min.x + 4.0, bottom)),
+            corner_radius(zoom, 1.5),
+            bar_color,
+        );
+        painter.text(
+            pos2(output.min.x + 10.0, output.center().y),
+            Align2::LEFT_CENTER,
+            format!("{} ·", rule_layout.index + 1),
+            font_label.clone(),
+            TEXT_COLOR,
+        );
+        for field_canvas in [
+            rule_layout.notes,
+            rule_layout.velocity,
+            rule_layout.messages,
+            rule_layout.channels,
+        ] {
+            let field_screen = rect_to_screen(origin, view, field_canvas);
+            if field_screen.width() >= 3.0 && field_screen.height() >= 3.0 {
+                paint_splitter_field_frame(painter, field_screen, zoom);
+            }
+        }
+        for range in [rule_layout.notes, rule_layout.velocity] {
+            let range_screen = rect_to_screen(origin, view, range);
+            if range_screen.width() >= 20.0 {
+                painter.text(
+                    range_screen.center(),
+                    Align2::CENTER_CENTER,
+                    "→",
+                    font_label.clone(),
+                    TEXT_DIM,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_module_display(
     painter: &egui::Painter,
     origin: Pos2,
@@ -6166,7 +6464,11 @@ fn paint_module_display(
     let mid_y = display.center().y;
     if !matches!(
         kind,
-        ModuleKind::Wavetable | ModuleKind::Lfo | ModuleKind::Oscillator | ModuleKind::FmSynth
+        ModuleKind::Wavetable
+            | ModuleKind::Lfo
+            | ModuleKind::Oscillator
+            | ModuleKind::FmSynth
+            | ModuleKind::MidiSplitter
     ) {
         clipped.line_segment(
             [pos2(display.min.x + 2.0, mid_y), pos2(display.max.x - 2.0, mid_y)],
@@ -7636,8 +7938,18 @@ fn paint_node(
             };
             let fm_wavetable = kind == ModuleKind::FmSynth
                 && fm_operator_uses_wavetable(graph, node.id, control, fm_operator);
-            let module_layout =
-                module_control_layout_for(kind, content_canvas, fm_operator, fm_wavetable);
+            let splitter_visible = if kind == ModuleKind::MidiSplitter {
+                midi_splitter_visible_rules(control)
+            } else {
+                Vec::new()
+            };
+            let module_layout = module_control_layout_for(
+                kind,
+                content_canvas,
+                fm_operator,
+                fm_wavetable,
+                &splitter_visible,
+            );
             let accent = if matches!(
                 kind,
                 ModuleKind::Wavetable | ModuleKind::Oscillator | ModuleKind::FmSynth
@@ -7783,17 +8095,14 @@ fn paint_node(
                     TEXT_DIM,
                 );
             } else if kind == ModuleKind::MidiSplitter {
-                let header = to_screen(
+                paint_midi_splitter_panel(
+                    &label_painter,
                     origin,
                     view,
-                    pos2(content_canvas.min.x, content_canvas.min.y + 4.0),
-                );
-                label_painter.text(
-                    header,
-                    Align2::LEFT_CENTER,
-                    tr("Outputs 1-4: min/max note, min/max velocity, N/CC/PB types, channels 1-16", "Sorties 1-4 : touches min/max, vélocité min/max, types N/CC/PB, canaux 1-16"),
-                    FontId::proportional((8.0 * zoom).max(1.0)),
-                    TEXT_DIM,
+                    zoom,
+                    control,
+                    &module_layout,
+                    content_canvas,
                 );
             } else if kind == ModuleKind::MidiTransposeVelocity {
                 let footer = to_scene_footer(content_canvas);
@@ -12519,6 +12828,64 @@ fn draw_fm_operator_tabs(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_splitter_range_value(
+    ui: &mut Ui,
+    screen: Rect,
+    id: Id,
+    value: &mut u8,
+    default: u8,
+    note_names: bool,
+    pointer_over_overlay: bool,
+    tooltip: String,
+) -> bool {
+    if screen.width() < 3.0 || screen.height() < 3.0 {
+        return false;
+    }
+    let mut number = i32::from(*value);
+    let mut widget = egui::DragValue::new(&mut number).range(0..=127).speed(0.6);
+    if note_names {
+        widget = widget
+            .custom_formatter(|n, _| midi_note_name(n.round() as i32))
+            .custom_parser(|text| {
+                parse_midi_note_name(text).or_else(|| text.trim().parse::<f64>().ok())
+            });
+    }
+    let response = ui.put(screen, widget);
+    let changed = response.changed();
+    let double_clicked = response.double_clicked();
+    let response_id = response.id;
+    let _ = response.interact(Sense::hover());
+    let _ = response.on_hover_text(tooltip);
+    if !pointer_over_overlay && double_clicked {
+        *value = default;
+        ui.memory_mut(|memory| memory.surrender_focus(response_id));
+        return true;
+    }
+    if !pointer_over_overlay && changed {
+        let clamped = number.clamp(0, 127) as u8;
+        if clamped != *value {
+            *value = clamped;
+            return true;
+        }
+    }
+    let _ = id;
+    false
+}
+
+fn splitter_channels_label(mask: u16) -> String {
+    if mask == 0 {
+        tr("None", "Aucun").to_string()
+    } else if mask == u16::MAX {
+        tr("All", "Tous").to_string()
+    } else if mask.count_ones() == 1 {
+        let channel = mask.trailing_zeros() + 1;
+        tr_fmt!("Channel {}", "Canal {}", channel)
+    } else {
+        tr_fmt!("{} channels", "{} canaux", mask.count_ones())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_module_controls(
     ui: &mut Ui,
     graph: &GraphInfo,
@@ -12547,7 +12914,13 @@ fn draw_module_controls(
     };
     let mut fm_wavetable = kind == ModuleKind::FmSynth
         && fm_operator_uses_wavetable(graph, node.id, control, fm_operator);
-    let mut layout = module_control_layout_for(kind, content, fm_operator, fm_wavetable);
+    let splitter_visible = if kind == ModuleKind::MidiSplitter {
+        midi_splitter_visible_rules(control)
+    } else {
+        Vec::new()
+    };
+    let mut layout =
+        module_control_layout_for(kind, content, fm_operator, fm_wavetable, &splitter_visible);
     let accent = if matches!(
         kind,
         ModuleKind::Wavetable | ModuleKind::Oscillator | ModuleKind::FmSynth
@@ -12570,7 +12943,13 @@ fn draw_module_controls(
             state.canvas.fm_operators.insert(node.id, chosen);
             fm_operator = chosen;
             fm_wavetable = fm_operator_uses_wavetable(graph, node.id, control, chosen);
-            layout = module_control_layout_for(kind, content, chosen, fm_wavetable);
+            layout = module_control_layout_for(
+                kind,
+                content,
+                chosen,
+                fm_wavetable,
+                &splitter_visible,
+            );
         }
     }
 
@@ -13364,93 +13743,116 @@ fn draw_module_controls(
     if kind == ModuleKind::MidiSplitter {
         let mut module_state = control.state();
         let mut changed = false;
-        for (rule_index, rule_layout) in layout.splitter_rules.iter().enumerate() {
+        let mut names = module_state.splitter_names.clone();
+        let mut rest_choice: Option<bool> = None;
+
+        for rule_layout in &layout.splitter_rules {
+            let rule_index = rule_layout.index;
+            if rule_index >= MODULE_SPLITTER_RULE_COUNT {
+                continue;
+            }
             let mut rule = module_state.splitter_rules[rule_index];
             let mut rule_changed = false;
-            let enabled_screen = rect_to_screen(origin, view, rule_layout.enabled);
-            if enabled_screen.width() >= 3.0 {
-                let response = ui.put(
-                    enabled_screen,
-                    egui::Button::new(
-                        egui::RichText::new(format!("S{}", rule_index + 1)).small(),
-                    )
-                    .selected(rule.enabled),
+
+            // Editable output name.
+            let name_screen = rect_to_screen(origin, view, rule_layout.name);
+            if name_screen.width() >= 8.0 && name_screen.height() >= 4.0 {
+                let mut name = names[rule_index].clone();
+                let mut name_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("midi_splitter_name", node.id, rule_index))
+                        .max_rect(name_screen)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
-                if !pointer_over_overlay && response.clicked() {
-                    rule.enabled = !rule.enabled;
-                    rule_changed = true;
+                name_ui.set_clip_rect(ui.clip_rect().intersect(name_screen.expand(2.0)));
+                name_ui.spacing_mut().button_padding = vec2(2.0 * view.zoom, 0.0);
+                let response = name_ui.add_enabled(
+                    !pointer_over_overlay,
+                    egui::TextEdit::singleline(&mut name)
+                        .frame(false)
+                        .font(FontId::proportional((9.5 * view.zoom).max(1.0)))
+                        .text_color(TEXT_COLOR)
+                        .desired_width(name_screen.width()),
+                );
+                if !pointer_over_overlay && response.changed() {
+                    names[rule_index] = name.trim().chars().take(24).collect();
+                    changed = true;
                 }
-                let _ = response.on_hover_text(tr_fmt!(
-                    "Enable/disable output {}", "Activer/désactiver la sortie {}",
-                    rule_index + 1
+                let _ = response.on_hover_text(tr(
+                    "Click to rename this output",
+                    "Cliquez pour renommer cette sortie",
                 ));
             }
+
             let (default_key_min, default_key_max) = match rule_index {
                 0 => (0u8, 59u8),
                 1 => (60, 127),
                 _ => (0, 127),
             };
-            let drag_value =
-                |rect: Rect, value: &mut u8, default: u8, label: &str, ui: &mut Ui| -> bool {
-                    let screen = rect_to_screen(origin, view, rect);
-                    if screen.width() < 3.0 {
-                        return false;
-                    }
-                    let mut number = i32::from(*value);
-                    let response = ui.put(
-                        screen,
-                        egui::DragValue::new(&mut number)
-                            .range(0..=127)
-                            .speed(0.6),
-                    );
-                    let changed = response.changed();
-                    let double_clicked = response.double_clicked();
-                    let response_id = response.id;
-                    let _ = response.on_hover_text(label);
-                    if !pointer_over_overlay && double_clicked {
-                        *value = default;
-                        ui.memory_mut(|memory| memory.surrender_focus(response_id));
-                        return true;
-                    }
-                    if !pointer_over_overlay && changed {
-                        *value = number.clamp(0, 127) as u8;
-                        return true;
-                    }
-                    false
-                };
-            rule_changed |= drag_value(
-                rule_layout.key_min,
-                &mut rule.key_min,
-                default_key_min,
-                tr("Minimum note", "Touche minimale"),
-                ui,
-            );
-            rule_changed |= drag_value(
-                rule_layout.key_max,
-                &mut rule.key_max,
-                default_key_max,
-                tr("Maximum note", "Touche maximale"),
-                ui,
-            );
-            rule_changed |= drag_value(
-                rule_layout.velocity_min,
-                &mut rule.velocity_min,
-                0,
-                tr("Minimum velocity", "Vélocité minimale"),
-                ui,
-            );
-            rule_changed |= drag_value(
-                rule_layout.velocity_max,
-                &mut rule.velocity_max,
-                127,
-                tr("Maximum velocity", "Vélocité maximale"),
-                ui,
-            );
-            for (rect, active, label, tooltip, flag) in [
-                (rule_layout.notes, rule.notes, "N", "Notes", 0u8),
-                (rule_layout.cc, rule.cc, "CC", tr("CC / pressure / program", "CC / pression / programme"), 1),
+            for (rect, value, default, note_names, tooltip) in [
                 (
-                    rule_layout.pitch_bend,
+                    rule_layout.notes_min,
+                    &mut rule.key_min,
+                    default_key_min,
+                    true,
+                    tr("Minimum note", "Touche minimale"),
+                ),
+                (
+                    rule_layout.notes_max,
+                    &mut rule.key_max,
+                    default_key_max,
+                    true,
+                    tr("Maximum note", "Touche maximale"),
+                ),
+                (
+                    rule_layout.velocity_min,
+                    &mut rule.velocity_min,
+                    0,
+                    false,
+                    tr("Minimum velocity", "Vélocité minimale"),
+                ),
+                (
+                    rule_layout.velocity_max,
+                    &mut rule.velocity_max,
+                    127,
+                    false,
+                    tr("Maximum velocity", "Vélocité maximale"),
+                ),
+            ] {
+                let screen = rect_to_screen(origin, view, rect);
+                rule_changed |= draw_splitter_range_value(
+                    ui,
+                    screen,
+                    Id::new(("midi_splitter_value", node.id, rule_index, tooltip)),
+                    value,
+                    default,
+                    note_names,
+                    pointer_over_overlay,
+                    tooltip.to_string(),
+                );
+            }
+
+            // Messages toggles (Notes / CC / PB) inside one field.
+            for (rect, active, label, tooltip, flag) in [
+                (
+                    rule_layout.message_notes,
+                    rule.notes,
+                    tr("Notes", "Notes"),
+                    tr("Note on/off and polyphonic pressure", "Notes et pression polyphonique"),
+                    0u8,
+                ),
+                (
+                    rule_layout.message_cc,
+                    rule.cc,
+                    "CC",
+                    tr(
+                        "Control change, channel pressure and program change",
+                        "Contrôleurs CC, pression de canal et changement de programme",
+                    ),
+                    1,
+                ),
+                (
+                    rule_layout.message_pb,
                     rule.pitch_bend,
                     "PB",
                     "Pitch bend",
@@ -13458,12 +13860,25 @@ fn draw_module_controls(
                 ),
             ] {
                 let screen = rect_to_screen(origin, view, rect);
-                if screen.width() < 3.0 {
+                if screen.width() < 3.0 || screen.height() < 3.0 {
                     continue;
                 }
-                let response = ui.put(
+                let response = ui.interact(
                     screen,
-                    egui::Button::new(egui::RichText::new(label).small()).selected(active),
+                    Id::new(("midi_splitter_message", node.id, rule_index, flag)),
+                    Sense::click(),
+                );
+                let color = if active {
+                    TEXT_COLOR
+                } else {
+                    Color32::from_rgb(104, 104, 112)
+                };
+                ui.painter().text(
+                    screen.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional((9.5 * view.zoom).max(1.0)),
+                    color,
                 );
                 if !pointer_over_overlay && response.clicked() {
                     match flag {
@@ -13475,69 +13890,186 @@ fn draw_module_controls(
                 }
                 let _ = response.on_hover_text(tooltip);
             }
-            for (channel, channel_rect) in rule_layout.channels.iter().enumerate() {
-                let screen = rect_to_screen(origin, view, *channel_rect);
-                if screen.width() < 3.0 {
-                    continue;
-                }
-                let bit = 1u16 << channel;
-                let active = rule.channel_mask & bit != 0;
-                let response = ui.put(
-                    screen,
-                    egui::Button::new(
-                        egui::RichText::new(format!("{}", channel + 1))
-                            .size((8.5 * view.zoom).max(1.0)),
-                    )
-                    .selected(active),
+
+            // Channels dropdown with an all-channels shortcut and 16 checkboxes.
+            let channels_screen = rect_to_screen(origin, view, rule_layout.channels);
+            if channels_screen.width() >= 8.0 && channels_screen.height() >= 4.0 {
+                let selected = splitter_channels_label(rule.channel_mask);
+                let mut choice_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("midi_splitter_channels_ui", node.id, rule_index))
+                        .max_rect(channels_screen)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
-                if !pointer_over_overlay && response.clicked() {
-                    rule.channel_mask ^= bit;
-                    rule_changed = true;
-                }
-                let _ = response.on_hover_text(tr_fmt!(
-                    "Output {} · MIDI channel {}", "Sortie {} · canal MIDI {}",
-                    rule_index + 1,
-                    channel + 1
-                ));
+                choice_ui.set_clip_rect(ui.clip_rect().intersect(channels_screen.expand(2.0)));
+                choice_ui.spacing_mut().interact_size.y = channels_screen.height().max(1.0);
+                choice_ui.spacing_mut().button_padding =
+                    vec2((5.0 * view.zoom).max(0.5), (0.0 * view.zoom).max(0.0));
+                choice_ui.add_enabled_ui(!pointer_over_overlay, |ui| {
+                    egui::ComboBox::from_id_salt(("midi_splitter_channels", node.id, rule_index))
+                        .selected_text(
+                            egui::RichText::new(selected)
+                                .size((9.5 * view.zoom).max(1.0))
+                                .color(TEXT_COLOR),
+                        )
+                        .width(channels_screen.width().max(1.0))
+                        .height(300.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(170.0);
+                            let mut all = rule.channel_mask == u16::MAX;
+                            if ui
+                                .checkbox(&mut all, tr("All channels", "Tous les canaux"))
+                                .changed()
+                            {
+                                rule.channel_mask = if all { u16::MAX } else { 0 };
+                                rule_changed = true;
+                            }
+                            ui.separator();
+                            for channel in 0..16usize {
+                                let bit = 1u16 << channel;
+                                let mut active = rule.channel_mask & bit != 0;
+                                if ui
+                                    .checkbox(
+                                        &mut active,
+                                        tr_fmt!("Channel {}", "Canal {}", channel + 1),
+                                    )
+                                    .changed()
+                                {
+                                    if active {
+                                        rule.channel_mask |= bit;
+                                    } else {
+                                        rule.channel_mask &= !bit;
+                                    }
+                                    rule_changed = true;
+                                }
+                            }
+                        });
+                });
             }
+
             if rule_changed {
                 module_state.splitter_rules[rule_index] = rule;
                 changed = true;
             }
         }
-        if let Some(rest_rect) = layout.splitter_rest {
-            let screen = rect_to_screen(origin, view, rest_rect);
-            if screen.width() >= 3.0 {
-                let active = module_state.splitter_rest_enabled;
-                let response = ui.put(
-                    screen,
-                    egui::Button::new(
-                        egui::RichText::new(if active {
-                            tr("Rest output: on", "Sortie reste : activée")
-                        } else {
-                            tr("Rest output: off", "Sortie reste : désactivée")
-                        })
-                        .small(),
-                    )
-                    .selected(active),
-                );
+
+        // Add an output (enables the next disabled rule, full range by default).
+        if let Some(add_canvas) = layout.splitter_add {
+            let screen = rect_to_screen(origin, view, add_canvas);
+            if screen.width() >= 4.0 && screen.height() >= 4.0 {
+                let next = (0..MODULE_SPLITTER_RULE_COUNT)
+                    .find(|index| !module_state.splitter_rules[*index].enabled);
+                let response = ui
+                    .add_enabled_ui(!pointer_over_overlay && next.is_some(), |ui| {
+                        ui.put(
+                            screen,
+                            egui::Button::new(
+                                egui::RichText::new(tr("+ Add an output", "+ Ajouter une sortie"))
+                                    .size((9.5 * view.zoom).max(1.0)),
+                            ),
+                        )
+                    })
+                    .inner;
                 if !pointer_over_overlay && response.clicked() {
-                    let value = if active { 0.0 } else { 1.0 };
-                    module_state.splitter_rest_enabled = !active;
-                    module_state.set_parameter(1, value);
-                    if let Some((params, setter)) = host_sync {
-                        sync_module_host_param(graph, params, setter, node.id, 1, value);
+                    if let Some(index) = next {
+                        module_state.splitter_rules[index] =
+                            host_core::modules::SplitterRule {
+                                enabled: true,
+                                ..Default::default()
+                            };
+                        names[index].clear();
+                        changed = true;
                     }
-                    record_touched_parameter(state, node.id, 1);
-                    learn_touch_parameter(state, shared, graph, node.id, 1);
-                    changed = true;
                 }
-                let _ = response.on_hover_text(
-                    tr("Send messages matching no rule to MIDI output 5", "Envoyer à la 5e sortie MIDI les messages qui ne correspondent à aucune règle"),
-                );
+                let _ = response.on_hover_text(tr(
+                    "Add a new MIDI output (up to 4 outputs)",
+                    "Ajouter une nouvelle sortie MIDI (4 sorties maximum)",
+                ));
             }
         }
+
+        // Unrouted notes: ignored or sent to MIDI output 5 (rest output).
+        if let Some(rest_canvas) = layout.splitter_rest {
+            let screen = rect_to_screen(origin, view, rest_canvas);
+            if screen.width() >= 8.0 && screen.height() >= 4.0 {
+                let active = module_state.splitter_rest_enabled;
+                let selected = if active {
+                    tr(
+                        "Unrouted notes: Output 5 (rest)",
+                        "Notes non routées : Sortie 5 (reste)",
+                    )
+                } else {
+                    tr("Unrouted notes: ignored", "Notes non routées : ignorées")
+                };
+                let mut choice_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("midi_splitter_rest_ui", node.id))
+                        .max_rect(screen)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
+                choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
+                choice_ui.spacing_mut().button_padding =
+                    vec2((6.0 * view.zoom).max(0.5), (0.0 * view.zoom).max(0.0));
+                choice_ui.add_enabled_ui(!pointer_over_overlay, |ui| {
+                    egui::ComboBox::from_id_salt(("midi_splitter_rest", node.id))
+                        .selected_text(
+                            egui::RichText::new(selected)
+                                .size((9.5 * view.zoom).max(1.0))
+                                .color(TEXT_COLOR),
+                        )
+                        .width(screen.width().max(1.0))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(screen.width().max(260.0));
+                            if ui
+                                .selectable_label(
+                                    !active,
+                                    tr(
+                                        "Unrouted notes: ignored",
+                                        "Notes non routées : ignorées",
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                rest_choice = Some(false);
+                            }
+                            if ui
+                                .selectable_label(
+                                    active,
+                                    tr(
+                                        "Unrouted notes: Output 5 (rest)",
+                                        "Notes non routées : Sortie 5 (reste)",
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                rest_choice = Some(true);
+                            }
+                        });
+                });
+            }
+        }
+
+        if let Some(value) = rest_choice {
+            let active = module_state.splitter_rest_enabled;
+            if value != active {
+                let normalized = if value { 1.0 } else { 0.0 };
+                module_state.splitter_rest_enabled = value;
+                module_state.set_parameter(1, normalized);
+                if let Some((params, setter)) = host_sync {
+                    sync_module_host_param(graph, params, setter, node.id, 1, normalized);
+                }
+                record_touched_parameter(state, node.id, 1);
+                learn_touch_parameter(state, shared, graph, node.id, 1);
+                changed = true;
+            }
+        }
+
         if changed {
+            module_state.splitter_names = names;
+            let module_state = module_state.sanitized();
             control.set_state(&module_state);
             shared.request_set_module_state(node.id, module_state);
         }
@@ -29731,7 +30263,8 @@ mod tests {
                 module: Some(Arc::clone(&control)),
             };
             let size = node_size(&node, false);
-            assert_eq!(size, vec2(module_node_size(kind).0, module_node_size(kind).1));
+            let default_size = module_node_size_for(kind, 2);
+            assert_eq!(size, vec2(default_size.0, default_size.1));
             let node_rect = Rect::from_min_size(Pos2::ZERO, size);
             // Every built-in module can be collapsed to its header: same width, smaller height,
             // with a collapse toggle inside the header.
@@ -29786,6 +30319,44 @@ mod tests {
                         && rect.min.y >= content.min.y - 0.01
                         && rect.max.y <= content.max.y + 0.01,
                     "module extra row {rect:?} outside content {content:?}"
+                );
+            }
+            for rule_layout in &layout.splitter_rules {
+                for rect in [
+                    rule_layout.output,
+                    rule_layout.name,
+                    rule_layout.notes,
+                    rule_layout.notes_min,
+                    rule_layout.notes_max,
+                    rule_layout.velocity,
+                    rule_layout.velocity_min,
+                    rule_layout.velocity_max,
+                    rule_layout.messages,
+                    rule_layout.message_notes,
+                    rule_layout.message_cc,
+                    rule_layout.message_pb,
+                    rule_layout.channels,
+                ] {
+                    assert!(
+                        rect.min.x >= content.min.x - 0.01
+                            && rect.max.x <= content.max.x + 0.01
+                            && rect.min.y >= content.min.y - 0.01
+                            && rect.max.y <= content.max.y + 0.01,
+                        "splitter control {rect:?} outside content {content:?}"
+                    );
+                }
+            }
+            for rect in layout
+                .splitter_add
+                .iter()
+                .chain(layout.splitter_rest.iter())
+            {
+                assert!(
+                    rect.min.x >= content.min.x - 0.01
+                        && rect.max.x <= content.max.x + 0.01
+                        && rect.min.y >= content.min.y - 0.01
+                        && rect.max.y <= content.max.y + 0.01,
+                    "splitter footer {rect:?} outside content {content:?}"
                 );
             }
             for rect in layout
@@ -32183,7 +32754,10 @@ mod tests {
         let size = node_size(&node, false);
         assert_eq!(
             size,
-            vec2(module_node_size(kind).0, module_node_size(kind).1)
+            {
+                let size = module_node_size_for(kind, 2);
+                vec2(size.0, size.1)
+            }
         );
         let rect = Rect::from_min_size(Pos2::ZERO, size);
         let layout_ports = compute_ports(&node, rect, false);
@@ -33303,7 +33877,7 @@ mod tests {
             .find(|layout| layout.id == node.id)
             .expect("fm synth layout");
         let content = module_content_rect(&node, node_layout.rect);
-        let layout = module_control_layout_for(ModuleKind::FmSynth, content, 0, false);
+        let layout = module_control_layout_for(ModuleKind::FmSynth, content, 0, false, &[0, 1]);
         let click_at_pos = |state: &mut UiState, position: Pos2, time: f64| {
             let _ = frame(
                 state,
@@ -33437,7 +34011,8 @@ mod tests {
             wavetable_frame.is_some(),
             "Wavetable mode must show the WT Pos knob"
         );
-        let wavetable_layout = module_control_layout_for(ModuleKind::FmSynth, content, 1, true);
+        let wavetable_layout =
+            module_control_layout_for(ModuleKind::FmSynth, content, 1, true, &[0, 1]);
         assert!(
             wavetable_layout.wavetable_select.is_some()
                 && wavetable_layout.wavetable_prev.is_some()
