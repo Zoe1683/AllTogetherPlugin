@@ -14163,6 +14163,7 @@ fn draw_module_controls(
                 let response = choice_ui
                     .add_enabled_ui(!pointer_over_overlay, |ui| {
                         egui::ComboBox::from_id_salt(("midi_selector_dropdown", node.id, id))
+                            .wrap_mode(egui::TextWrapMode::Extend)
                             .selected_text(
                                 egui::RichText::new(tr_fmt!(
                                     "Channel {}",
@@ -14272,8 +14273,22 @@ fn draw_module_controls(
                         Sense::click(),
                     );
                     if !pointer_over_overlay && response.clicked() {
-                        rule.enabled = false;
-                        rule_changed = true;
+                        // Compact the remaining outputs so the displayed/output port numbers stay
+                        // consecutive (and the split bar follows the remaining output).
+                        for position in rule_index..MODULE_SPLITTER_RULE_COUNT - 1 {
+                            module_state.splitter_rules[position] =
+                                module_state.splitter_rules[position + 1];
+                            names[position] = names[position + 1].clone();
+                        }
+                        let last = MODULE_SPLITTER_RULE_COUNT - 1;
+                        module_state.splitter_rules[last] =
+                            host_core::modules::SplitterRule {
+                                enabled: false,
+                                ..Default::default()
+                            };
+                        names[last] = "Output".to_string();
+                        changed = true;
+                        break;
                     }
                     let _ = response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -14408,6 +14423,7 @@ fn draw_module_controls(
                     vec2((5.0 * view.zoom).max(0.5), (0.0 * view.zoom).max(0.0));
                 choice_ui.add_enabled_ui(!pointer_over_overlay, |ui| {
                     egui::ComboBox::from_id_salt(("midi_splitter_channels", node.id, rule_index))
+                        .wrap_mode(egui::TextWrapMode::Extend)
                         .selected_text(
                             egui::RichText::new(selected)
                                 .size((9.5 * view.zoom).max(1.0))
@@ -14516,6 +14532,7 @@ fn draw_module_controls(
                 choice_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 choice_ui.add_enabled_ui(!pointer_over_overlay, |ui| {
                     egui::ComboBox::from_id_salt(("midi_splitter_rest", node.id))
+                        .wrap_mode(egui::TextWrapMode::Extend)
                         .selected_text(
                             egui::RichText::new(selected)
                                 .size((9.5 * view.zoom).max(1.0))
