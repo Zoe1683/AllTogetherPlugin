@@ -346,15 +346,28 @@ where
         };
 
         if do_repaint_now {
-            self.renderer.render(
-                #[cfg(feature = "opengl")]
-                window,
-                self.bg_color,
-                self.physical_size,
-                self.pixels_per_point,
-                &mut self.egui_ctx,
-                &mut full_output,
-            );
+            // Never let a panic from the GPU backend (validation error, lost device, ...) unwind
+            // through baseview's `extern "system"` window procedure: that aborts the whole host
+            // process (REAPER). Skip the frame and retry on the next tick instead.
+            let bg_color = self.bg_color;
+            let physical_size = self.physical_size;
+            let pixels_per_point = self.pixels_per_point;
+            let renderer = &mut self.renderer;
+            let egui_ctx = &mut self.egui_ctx;
+            let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                renderer.render(
+                    #[cfg(feature = "opengl")]
+                    window,
+                    bg_color,
+                    physical_size,
+                    pixels_per_point,
+                    egui_ctx,
+                    &mut full_output,
+                );
+            }));
+            if rendered.is_err() {
+                log::error!("egui-baseview: frame rendering panicked, frame skipped");
+            }
 
             self.repaint_after = None;
         } else if let Some(repaint_after) = now.checked_add(viewport_output.repaint_delay) {
@@ -567,13 +580,12 @@ where
 
                     self.egui_input.screen_rect = Some(screen_rect);
 
-                    let viewport_info = self
-                        .egui_input
-                        .viewports
-                        .get_mut(&self.viewport_id)
-                        .unwrap();
-                    viewport_info.native_pixels_per_point = Some(self.pixels_per_point);
-                    viewport_info.inner_rect = Some(screen_rect);
+                    if let Some(viewport_info) =
+                        self.egui_input.viewports.get_mut(&self.viewport_id)
+                    {
+                        viewport_info.native_pixels_per_point = Some(self.pixels_per_point);
+                        viewport_info.inner_rect = Some(screen_rect);
+                    }
 
                     // Schedule to repaint on the next frame.
                     self.repaint_after = Some(Instant::now());
@@ -582,21 +594,21 @@ where
                     self.egui_input
                         .events
                         .push(egui::Event::WindowFocused(true));
-                    self.egui_input
-                        .viewports
-                        .get_mut(&self.viewport_id)
-                        .unwrap()
-                        .focused = Some(true);
+                    if let Some(viewport_info) =
+                        self.egui_input.viewports.get_mut(&self.viewport_id)
+                    {
+                        viewport_info.focused = Some(true);
+                    }
                 }
                 baseview::WindowEvent::Unfocused => {
                     self.egui_input
                         .events
                         .push(egui::Event::WindowFocused(false));
-                    self.egui_input
-                        .viewports
-                        .get_mut(&self.viewport_id)
-                        .unwrap()
-                        .focused = Some(false);
+                    if let Some(viewport_info) =
+                        self.egui_input.viewports.get_mut(&self.viewport_id)
+                    {
+                        viewport_info.focused = Some(false);
+                    }
                 }
                 baseview::WindowEvent::WillClose => {}
             },

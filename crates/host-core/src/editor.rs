@@ -35,13 +35,14 @@ use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IsWindow,
-    LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
-    CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
-    WM_CLOSE, WM_CREATE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetClientRect, GetMessageW, GetParent, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST,
+    IsIconic, IsWindow, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WindowFromPoint, CREATESTRUCTW, CS_HREDRAW, CS_OWNDC, CS_VREDRAW,
+    GWLP_USERDATA, HMENU, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_CREATE,
+    WM_NCDESTROY, WM_QUIT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 /// Window class and style shared by every hosted editor window (also used by `resizeView`).
@@ -1500,6 +1501,26 @@ fn dib_has_content(bits: *const c_void, byte_len: usize) -> bool {
         .any(|pixel| (pixel[0], pixel[1], pixel[2]) != first_color)
 }
 
+/// Whether the screen point lies over `hwnd` or one of its descendant windows while `hwnd` is
+/// visible and not minimized. Used before reading screen pixels as a capture fallback so an
+/// occluded/unshown window never records whatever other window is on top of that screen area.
+fn window_owns_screen_point(hwnd: HWND, point: POINT) -> bool {
+    // SAFETY: IsWindowVisible and IsIconic only query the state of a window handle.
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return false;
+    }
+    // SAFETY: WindowFromPoint only queries which window is under the given screen point.
+    let mut hit = unsafe { WindowFromPoint(point) };
+    while hit.0 != 0 {
+        if hit == hwnd {
+            return true;
+        }
+        // SAFETY: GetParent only walks the window tree.
+        hit = unsafe { GetParent(hit) };
+    }
+    false
+}
+
 fn capture_window(hwnd_raw: isize, path: &Path) -> Result<(), String> {
     let hwnd = HWND(hwnd_raw);
     let mut client = RECT::default();
@@ -1588,21 +1609,55 @@ fn capture_window(hwnd_raw: isize, path: &Path) -> Result<(), String> {
         let mut origin = POINT::default();
         // SAFETY: `hwnd` is live and `origin` is writable for one POINT.
         if unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
-            // SAFETY: `screen_dc` is valid and `origin` is the client origin in screen pixels.
-            captured = unsafe {
-                BitBlt(
-                    mem_dc,
-                    0,
-                    0,
-                    width,
-                    height,
-                    screen_dc,
-                    origin.x,
-                    origin.y,
-                    SRCCOPY,
-                )
+            // Only read screen pixels when our window is actually visible at those points;
+            // otherwise an occluded or hidden plugin would capture another window's content
+            // (wrong thumbnail).
+            let samples = [
+                POINT {
+                    x: origin.x + width / 2,
+                    y: origin.y + height / 2,
+                },
+                POINT {
+                    x: origin.x + width / 4,
+                    y: origin.y + height / 4,
+                },
+                POINT {
+                    x: origin.x + (width * 3) / 4,
+                    y: origin.y + height / 4,
+                },
+                POINT {
+                    x: origin.x + width / 4,
+                    y: origin.y + (height * 3) / 4,
+                },
+                POINT {
+                    x: origin.x + (width * 3) / 4,
+                    y: origin.y + (height * 3) / 4,
+                },
+            ];
+            let fully_visible = samples
+                .iter()
+                .all(|point| window_owns_screen_point(hwnd, *point));
+            if fully_visible {
+                // SAFETY: `screen_dc` is valid and `origin` is the client origin in screen
+                // pixels.
+                captured = unsafe {
+                    BitBlt(
+                        mem_dc,
+                        0,
+                        0,
+                        width,
+                        height,
+                        screen_dc,
+                        origin.x,
+                        origin.y,
+                        SRCCOPY,
+                    )
+                }
+                .as_bool();
+                if captured && !dib_has_content(bits, byte_len) {
+                    captured = false;
+                }
             }
-            .as_bool();
         }
     }
     if !captured {
@@ -1656,13 +1711,40 @@ fn capture_window(hwnd_raw: isize, path: &Path) -> Result<(), String> {
                 parent.display()
             )
         })?;
-    }
-    image.save(path).map_err(|err| {
-        crate::tr_fmt!(
-            "Could not save the capture: {err}",
-            "Enregistrement de la capture impossible : {err}"
+        // Write to a private temporary file then atomically rename it over the destination so
+        // the editor UI thread (or another instance of the plugin) never reads a half-written
+        // PNG, and concurrent captures cannot corrupt the cached thumbnail.
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("thumbnail.png");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let temp_path =
+            parent.join(format!(".{file_name}.{}.{unique}.tmp", std::process::id()));
+        if let Err(err) = image.save_with_format(&temp_path, image::ImageFormat::Png) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(crate::tr_fmt!(
+                "Could not save the capture: {err}",
+                "Enregistrement de la capture impossible : {err}"
+            ));
+        }
+        if let Err(err) = std::fs::rename(&temp_path, path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(crate::tr_fmt!(
+                "Could not save the capture: {err}",
+                "Enregistrement de la capture impossible : {err}"
+            ));
+        }
+    } else {
+        return Err(tr(
+            "the capture path has no parent folder",
+            "le chemin de capture n'a pas de dossier parent",
         )
-    })?;
+        .into());
+    }
     Ok(())
 }
 

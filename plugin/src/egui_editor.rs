@@ -239,33 +239,51 @@ where
                 ..GraphicsConfig::default()
             },
             state,
-            move |egui_ctx, _queue, state| build(egui_ctx, &mut state.write()),
-            move |egui_ctx, queue, state| {
-                let setter = ParamSetter::new(context.as_ref());
-
-                // Resize the native window when the in-app resize corner requested a new size.
-                if let Some(new_size) = egui_state.requested_size.swap(None) {
-                    if context.request_resize() {
-                        // `requested_size` and `EguiState::size` are logical points, while
-                        // baseview's `Queue::resize` takes physical pixels.
-                        let scale = egui_ctx.pixels_per_point();
-                        let physical_width =
-                            (new_size.0 as f32 * scale).round().max(1.0) as u32;
-                        let physical_height =
-                            (new_size.1 as f32 * scale).round().max(1.0) as u32;
-                        queue.resize(PhySize::new(physical_width, physical_height));
-                        egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                            egui::Vec2::new(new_size.0 as f32, new_size.1 as f32),
-                        ));
-                        egui_state.size.store(new_size);
-                    }
+            move |egui_ctx, _queue, state| {
+                let state = &mut *state;
+                // A panic inside the UI code must not unwind through baseview's Win32 window
+                // procedure (`extern "system"`), which would abort the host DAW. Log and keep
+                // the editor alive; the next tick retries with a fresh frame.
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    build(egui_ctx, &mut state.write());
+                }));
+                if built.is_err() {
+                    nih_plug::log::error!("AllTogetherPlugin: UI build panicked");
                 }
+            },
+            move |egui_ctx, queue, state| {
+                let state = &mut *state;
+                let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let setter = ParamSetter::new(context.as_ref());
 
-                // Do not force a redraw on every tick: egui requests repaints on input events and
-                // the UI update requests continuous 60 fps frames only while something is moving
-                // (animated modules, meters, drags, loaders). When idle the GPU is not woken up,
-                // which keeps its usage near zero instead of redrawing a static window.
-                (update)(egui_ctx, &setter, &mut state.write());
+                    // Resize the native window when the in-app resize corner requested a new size.
+                    if let Some(new_size) = egui_state.requested_size.swap(None) {
+                        if context.request_resize() {
+                            // `requested_size` and `EguiState::size` are logical points, while
+                            // baseview's `Queue::resize` takes physical pixels.
+                            let scale = egui_ctx.pixels_per_point();
+                            let physical_width =
+                                (new_size.0 as f32 * scale).round().max(1.0) as u32;
+                            let physical_height =
+                                (new_size.1 as f32 * scale).round().max(1.0) as u32;
+                            queue.resize(PhySize::new(physical_width, physical_height));
+                            egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                egui::Vec2::new(new_size.0 as f32, new_size.1 as f32),
+                            ));
+                            egui_state.size.store(new_size);
+                        }
+                    }
+
+                    // Do not force a redraw on every tick: egui requests repaints on input events
+                    // and the UI update requests continuous 60 fps frames only while something is
+                    // moving (animated modules, meters, drags, loaders). When idle the GPU is not
+                    // woken up, which keeps its usage near zero instead of redrawing a static
+                    // window.
+                    (update)(egui_ctx, &setter, &mut state.write());
+                }));
+                if rendered.is_err() {
+                    nih_plug::log::error!("AllTogetherPlugin: UI update panicked; frame skipped");
+                }
             },
         );
 

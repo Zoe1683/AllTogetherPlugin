@@ -180,12 +180,20 @@ impl Renderer {
     }
 
     fn resize_and_generate_msaa_view(&mut self, width: u32, height: u32) {
+        // A zero-sized surface is rejected by wgpu (and its default error handler panics, which
+        // would unwind through the Win32 window procedure and abort the host DAW). Keep the old
+        // configuration and wait until the window has a drawable area again.
+        if width == 0 || height == 0 {
+            return;
+        }
+
         let render_state = self.render_state.as_ref();
 
+        // Configure before recording the new size so a rejected configuration is retried on the
+        // next frame instead of being considered already applied.
+        self.configure_surface(width, height);
         self.width = width;
         self.height = height;
-
-        self.configure_surface(width, height);
 
         let texture_format = render_state.target_format;
         self.msaa_texture_view = (MSAA_SAMPLES > 1).then(|| {
@@ -223,6 +231,26 @@ impl Renderer {
         } = physical_size;
 
         let shapes = std::mem::take(&mut full_output.shapes);
+
+        // Hidden, minimized or zero-sized windows (common in DAWs while a track/FX window is
+        // created or duplicated) have no drawable surface. egui only hands its texture deltas
+        // once, so flush them before returning; configuring or presenting a 0x0 surface panics.
+        if canvas_width == 0 || canvas_height == 0 {
+            let render_state = self.render_state.as_ref();
+            let mut renderer = render_state.renderer.write();
+            for (id, image_delta) in &full_output.textures_delta.set {
+                renderer.update_texture(
+                    &render_state.device,
+                    &render_state.queue,
+                    *id,
+                    image_delta,
+                );
+            }
+            for id in &full_output.textures_delta.free {
+                renderer.free_texture(id);
+            }
+            return;
+        }
 
         let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
