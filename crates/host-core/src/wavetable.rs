@@ -494,24 +494,24 @@ pub fn scan_wavetables(user_folders: &[String]) -> Vec<WavetableEntry> {
     let mut seen_keys = std::collections::HashSet::new();
     let mut seen_user_roots: Vec<PathBuf> = Vec::new();
     if let Some(root) = builtin_wavetable_dir() {
-        let Ok(dirs) = std::fs::read_dir(&root) else {
-            return entries;
-        };
-        let mut folders: Vec<PathBuf> = dirs
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.is_dir())
-            .collect();
-        folders.sort();
-        for folder in folders {
-            let label = folder
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let mut found = Vec::new();
-            collect_wavetable_files(&folder, &root, &label, true, 0, &mut found);
-            for entry in found {
-                if seen_keys.insert(entry.key.clone()) {
-                    entries.push(entry);
+        // A missing/unreadable built-in folder must not skip the configured user folders.
+        if let Ok(dirs) = std::fs::read_dir(&root) {
+            let mut folders: Vec<PathBuf> = dirs
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.is_dir())
+                .collect();
+            folders.sort();
+            for folder in folders {
+                let label = folder
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut found = Vec::new();
+                collect_wavetable_files(&folder, &root, &label, true, 0, &mut found);
+                for entry in found {
+                    if seen_keys.insert(entry.key.clone()) {
+                        entries.push(entry);
+                    }
                 }
             }
         }
@@ -540,12 +540,12 @@ pub fn scan_wavetables(user_folders: &[String]) -> Vec<WavetableEntry> {
             }
         }
     }
-    entries.sort_by(|left, right| {
-        left.folder
-            .to_lowercase()
-            .cmp(&right.folder.to_lowercase())
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-            .then_with(|| left.key.cmp(&right.key))
+    entries.sort_by_cached_key(|entry| {
+        (
+            entry.folder.to_lowercase(),
+            entry.name.to_lowercase(),
+            entry.key.clone(),
+        )
     });
     entries
 }

@@ -524,10 +524,6 @@ impl RecorderBuffer {
             .min(self.capacity_frames)
     }
 
-    pub fn is_full(&self) -> bool {
-        self.frames_written() >= self.capacity_frames
-    }
-
     pub fn capacity_frames(&self) -> usize {
         self.capacity_frames
     }

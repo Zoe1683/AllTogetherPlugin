@@ -22,14 +22,9 @@ use clack_host::prelude::*;
 pub(crate) struct ClapHostControl {
     /// Raw `HWND` of the floating editor window (`0` when closed), shared with the editor handle.
     pub(crate) hwnd: Arc<AtomicIsize>,
-    restart_requested: AtomicBool,
-    process_requested: AtomicBool,
     callback_requested: Arc<AtomicBool>,
-    flush_requested: AtomicBool,
     pub(crate) latency_changed: Arc<AtomicBool>,
-    state_dirty: AtomicBool,
     params_rescanned: Arc<AtomicBool>,
-    audio_ports_rescanned: AtomicBool,
     /// Lock-free flag set when the plugin requests a host restart (request_restart, parameter
     /// or audio port rescan). Polled by the loader thread without pausing audio first; the actual
     /// reconfiguration happens while the audio thread is parked.
@@ -40,14 +35,9 @@ impl ClapHostControl {
     pub(crate) fn new() -> Self {
         Self {
             hwnd: Arc::new(AtomicIsize::new(0)),
-            restart_requested: AtomicBool::new(false),
-            process_requested: AtomicBool::new(false),
             callback_requested: Arc::new(AtomicBool::new(false)),
-            flush_requested: AtomicBool::new(false),
             latency_changed: Arc::new(AtomicBool::new(false)),
-            state_dirty: AtomicBool::new(false),
             params_rescanned: Arc::new(AtomicBool::new(false)),
-            audio_ports_rescanned: AtomicBool::new(false),
             restart_flag: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -137,14 +127,12 @@ impl HostHandlers for ClapHost {
 
 impl<'a> SharedHandler<'a> for ClapHostShared {
     fn request_restart(&self) {
-        self.control.restart_requested.store(true, Ordering::Release);
         self.control.restart_flag.store(true, Ordering::Release);
     }
 
     fn request_process(&self) {
-        self.control
-            .process_requested
-            .store(true, Ordering::Release);
+        // The host processes whenever the DAW calls `process()`; there is no idle process
+        // callback to schedule.
     }
 
     fn request_callback(&self) {
@@ -158,7 +146,7 @@ impl<'a> MainThreadHandler<'a> for ClapHostMain {}
 
 impl HostParamsImplShared for ClapHostShared {
     fn request_flush(&self) {
-        self.control.flush_requested.store(true, Ordering::Release);
+        // Parameter changes are already delivered as input events on the next block.
     }
 }
 
@@ -174,9 +162,7 @@ impl HostParamsImplMainThread for ClapHostMain {
 }
 
 impl HostStateImpl for ClapHostMain {
-    fn mark_dirty(&self) {
-        self.control.state_dirty.store(true, Ordering::Release);
-    }
+    fn mark_dirty(&self) {}
 }
 
 impl HostLatencyImpl for ClapHostMain {
@@ -192,9 +178,6 @@ impl HostAudioPortsImpl for ClapHostMain {
     }
 
     fn rescan(&self, _flags: AudioPortRescanFlags) {
-        self.control
-            .audio_ports_rescanned
-            .store(true, Ordering::Release);
         self.control.restart_flag.store(true, Ordering::Release);
     }
 }

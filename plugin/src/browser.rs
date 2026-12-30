@@ -243,7 +243,7 @@ impl BrowserQuery {
 }
 
 /// Plugins of one vendor, sorted by display name. Indices refer to the cache entries slice passed
-/// to [`filtered_groups`].
+/// to [`filtered_groups_with_organizer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VendorGroup {
     /// Display name: vendor name in vendor mode, folder name in folder mode ("Non classés" for
@@ -257,23 +257,30 @@ pub struct VendorGroup {
 }
 
 fn sort_group_entries(group_entries: &mut [usize], entries: &[CacheEntry]) {
-    group_entries.sort_by(|&left_index, &right_index| {
-        let left = &entries[left_index];
-        let right = &entries[right_index];
-        left.name
-            .to_lowercase()
-            .cmp(&right.name.to_lowercase())
+    // Lowercase each name once instead of allocating twice per comparison.
+    let mut keyed: Vec<(usize, String)> = group_entries
+        .iter()
+        .map(|&index| (index, entries[index].name.to_lowercase()))
+        .collect();
+    keyed.sort_by(|(left_index, left_key), (right_index, right_key)| {
+        let left = &entries[*left_index];
+        let right = &entries[*right_index];
+        left_key
+            .cmp(right_key)
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.plugin_id.cmp(&right.plugin_id))
             .then_with(|| left.path.cmp(&right.path))
     });
+    for (slot, (index, _)) in group_entries.iter_mut().zip(keyed) {
+        *slot = index;
+    }
 }
 
 /// Filters cache entries and groups the matching ones by vendor (vendors and plugins sorted
 /// alphabetically, case-insensitively). Failed entries are never listed. Depending on
 /// `duplicate_policy`, entries whose normalized name exists in both VST3 and CLAP are hidden in
 /// one of the two formats.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn filtered_groups(
     entries: &[CacheEntry],
     query: &BrowserQuery,
@@ -301,13 +308,18 @@ pub fn filtered_groups_with_organizer(
     folders: &[BrowserFolder],
     assignments: &HashMap<String, String>,
 ) -> Vec<VendorGroup> {
-    // Determine which formats exist for each normalized plugin name among successful entries.
+    // Filter by the query first, then compute duplicate sets from the matching entries only.
+    // Computing them from the whole cache would hide a matching CLAP entry because an unrelated
+    // (filtered-out) VST3 entry happens to share its normalized name.
+    let mut matching: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| query.matches(entry, favorites).then_some(index))
+        .collect();
     let mut has_vst3: HashSet<String> = HashSet::new();
     let mut has_clap: HashSet<String> = HashSet::new();
-    for entry in entries {
-        if entry.is_failed() {
-            continue;
-        }
+    for &index in &matching {
+        let entry = &entries[index];
         let name = normalize_plugin_name(&entry.name);
         if name.is_empty() {
             continue;
@@ -333,13 +345,7 @@ pub fn filtered_groups_with_organizer(
             DuplicatePolicy::ShowAll => false,
         }
     };
-
-    let mut matching = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if !is_hidden_duplicate(entry) && query.matches(entry, favorites) {
-            matching.push(index);
-        }
-    }
+    matching.retain(|&index| !is_hidden_duplicate(&entries[index]));
 
     match group_mode {
         BrowserGroupMode::Vendors => {
@@ -379,7 +385,8 @@ pub fn filtered_groups_with_organizer(
                 let right_modules = right.key == "modules";
                 right_modules
                     .cmp(&left_modules)
-                    .then_with(|| left.vendor.to_lowercase().cmp(&right.vendor.to_lowercase()))
+                    // `key` is already the lowercased display name of the vendor.
+                    .then_with(|| left.key.cmp(&right.key))
                     .then_with(|| left.vendor.cmp(&right.vendor))
             });
             groups
@@ -388,17 +395,19 @@ pub fn filtered_groups_with_organizer(
             if matching.is_empty() {
                 return Vec::new();
             }
-            let mut sorted_folders: Vec<&BrowserFolder> = folders.iter().collect();
-            sorted_folders.sort_by(|left, right| {
-                left.name
-                    .to_lowercase()
-                    .cmp(&right.name.to_lowercase())
+            let mut sorted_folders: Vec<(&BrowserFolder, String)> = folders
+                .iter()
+                .map(|folder| (folder, folder.name.to_lowercase()))
+                .collect();
+            sorted_folders.sort_by(|(left, left_key), (right, right_key)| {
+                left_key
+                    .cmp(right_key)
                     .then_with(|| left.name.cmp(&right.name))
                     .then_with(|| left.id.cmp(&right.id))
             });
             let mut groups: Vec<VendorGroup> = Vec::with_capacity(sorted_folders.len() + 1);
             let mut lookup: HashMap<&str, usize> = HashMap::new();
-            for folder in sorted_folders {
+            for (folder, _) in sorted_folders {
                 let group_index = groups.len();
                 lookup.insert(folder.id.as_str(), group_index);
                 groups.push(VendorGroup {

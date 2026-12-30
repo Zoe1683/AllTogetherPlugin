@@ -123,12 +123,7 @@ pub fn list_presets_in(dir: &Path) -> Vec<PresetEntry> {
             size,
         });
     }
-    entries.sort_by(|left, right| {
-        left.name
-            .to_lowercase()
-            .cmp(&right.name.to_lowercase())
-            .then_with(|| left.name.cmp(&right.name))
-    });
+    entries.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.name.clone()));
     entries
 }
 

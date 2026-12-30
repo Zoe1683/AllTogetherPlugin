@@ -1589,6 +1589,8 @@ struct ThumbnailEntry {
     /// Scanned plugin class id of the node: shell modules (Waves WaveShell, ...) share one file
     /// path for several plugins, so the thumbnail cache key must include the class id.
     plugin_id: Option<String>,
+    /// Cached on-disk path for this node, recomputed only when the plugin path/id changes.
+    cache_path: Option<Arc<PathBuf>>,
     texture: Option<egui::TextureHandle>,
     source_mtime: Option<SystemTime>,
     /// Last time the on-disk thumbnail file was stat'ed (throttled so continuous repaints do
@@ -2241,7 +2243,7 @@ fn arp_knob_value_rect(knob: Rect) -> Rect {
     )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout {
     module_control_layout_for(kind, content, 0, false, &[0, 1])
 }
@@ -4588,6 +4590,9 @@ fn sync_canvas_state(canvas: &mut CanvasState, graph: &GraphInfo) {
     canvas.module_collapsed.retain(|id| ids.contains(id));
     canvas.sequencer_pages.retain(|id, _| ids.contains(id));
     canvas.fm_operators.retain(|id, _| ids.contains(id));
+    canvas
+        .oscillator_animations
+        .retain(|id, _| ids.contains(id));
     if let Some(node) = canvas.selected_node {
         if !ids.contains(&node) {
             canvas.selected_node = None;
@@ -4793,19 +4798,23 @@ fn update_thumbnails(
         if node.kind != NodeKind::Plugin {
             continue;
         }
-        let Some(plugin_path) = node.plugin_path.clone() else {
+        let Some(plugin_path) = node.plugin_path.as_deref() else {
             continue;
         };
-        let plugin_id = node.plugin_id.clone();
-        let cache_path = thumbnail_cache_path(&plugin_path, plugin_id.as_deref(), node.id);
+        let plugin_id = node.plugin_id.as_deref();
         let entry = thumbnails.entry(node.id).or_default();
-        if entry.path.as_ref() != Some(&plugin_path) || entry.plugin_id != plugin_id {
+        if entry.path.as_deref() != Some(plugin_path) || entry.plugin_id.as_deref() != plugin_id {
+            let cache_path = thumbnail_cache_path(plugin_path, plugin_id, node.id);
             *entry = ThumbnailEntry {
-                path: Some(plugin_path),
-                plugin_id,
+                path: Some(plugin_path.to_path_buf()),
+                plugin_id: plugin_id.map(str::to_owned),
+                cache_path: Some(Arc::new(cache_path)),
                 ..Default::default()
             };
         }
+        let Some(cache_path) = entry.cache_path.clone() else {
+            continue;
+        };
         if let Some(editor) = &node.editor {
             if let Some(error) = editor.take_error() {
                 editor_error = Some(error);
@@ -4830,14 +4839,15 @@ fn update_thumbnails(
                     entry.capture_attempts += 1;
                     match editor.capture(&cache_path) {
                         Ok(()) => {
-                            capture_error = None;
                             captured = true;
                             entry.capture_done = true;
                             entry.source_mtime = None;
                             entry.mtime_checked = None;
                         }
                         Err(error) => {
-                            capture_error = Some(error.to_string());
+                            if capture_error.is_none() {
+                                capture_error = Some(error.to_string());
+                            }
                         }
                     }
                 }
@@ -4855,13 +4865,13 @@ fn update_thumbnails(
             .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(1));
         if check_mtime {
             entry.mtime_checked = Some(Instant::now());
-            let mtime = std::fs::metadata(&cache_path)
+            let mtime = std::fs::metadata(cache_path.as_path())
                 .and_then(|meta| meta.modified())
                 .ok();
             if mtime != entry.source_mtime {
                 entry.source_mtime = mtime;
                 entry.texture = if mtime.is_some() {
-                    load_thumbnail_texture(ctx, &cache_path)
+                    load_thumbnail_texture(ctx, cache_path.as_path())
                 } else {
                     None
                 };
@@ -4899,7 +4909,7 @@ fn hit_port(
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn hit_test(
     pointer: Pos2,
     origin: Pos2,
@@ -7769,6 +7779,17 @@ fn draw_sample_module_buttons(
                         host_core::sample::write_wav_file(&path, &sample)?;
                         Ok((node_id, slot, path))
                     });
+                } else if lock_sample_record_task(&state.sample_record_task).running {
+                    // Starting a new recording resets the recorder buffer; wait until the
+                    // previous take has been snapshotted and written by the background task.
+                    state.local_error = Some((
+                        tr(
+                            "The previous take is still being saved; retry in a moment",
+                            "La prise précédente est encore en cours d'enregistrement ; réessayez dans un instant",
+                        )
+                        .to_string(),
+                        Instant::now(),
+                    ));
                 } else if !control.start_recording() {
                     state.local_error = Some((
                         tr(
@@ -13173,7 +13194,7 @@ fn draw_splitter_range_value(
                 parse_midi_note_name(text).or_else(|| text.trim().parse::<f64>().ok())
             });
     }
-    let response = ui.put(screen, widget);
+    let response = ui.push_id(id, |ui| ui.put(screen, widget)).inner;
     let changed = response.changed();
     let double_clicked = response.double_clicked();
     let response_id = response.id;
@@ -13191,7 +13212,6 @@ fn draw_splitter_range_value(
             return true;
         }
     }
-    let _ = id;
     false
 }
 
@@ -15981,7 +16001,7 @@ fn show_context_menu(
 // Canvas drawing (input + paint)
 // ---------------------------------------------------------------------------------------------
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn draw_canvas(
     ui: &mut Ui,
     state: &mut UiState,
@@ -17163,8 +17183,8 @@ fn all_aftertouch_sources(graph: &GraphInfo) -> Vec<ModulationSourceView> {
     ]
 }
 
-/// Number of distinct sources with at least one row (macros, modulators, used MIDI CCs and used
-/// aftertouch sources).
+/// Number of available modulation sources shown in the matrix summary: macros and modulators,
+/// plus the MIDI CC and aftertouch sources actually used by at least one row.
 fn matrix_source_count(graph: &GraphInfo) -> usize {
     let mut used_cc: Vec<u8> = graph
         .macro_assignments
@@ -17546,11 +17566,22 @@ fn build_param_browser_rows<'a>(
     recent_collapsed: bool,
 ) -> Vec<ParamBrowserRow<'a>> {
     let needle = search.trim().to_lowercase();
+    // Only build the assigned-parameter set when the filter needs it; scanning every assignment
+    // for each parameter was O(parameters * assignments) on every frame.
+    let assigned_pairs: Option<HashSet<(NodeId, ParamId)>> = match assignment_filter {
+        ParamAssignmentFilter::All => None,
+        _ => Some(
+            graph
+                .macro_assignments
+                .iter()
+                .map(|assignment| (assignment.node, assignment.parameter))
+                .collect(),
+        ),
+    };
     let param_matches_filters = |node: &NodeStatus, param: &MacroParamInfo| -> bool {
-        let assigned = graph
-            .macro_assignments
-            .iter()
-            .any(|assignment| assignment.node == node.id && assignment.parameter == param.id);
+        let assigned = assigned_pairs
+            .as_ref()
+            .is_some_and(|pairs| pairs.contains(&(node.id, param.id)));
         match assignment_filter {
             ParamAssignmentFilter::All => {}
             ParamAssignmentFilter::Assigned if !assigned => return false,
@@ -18267,11 +18298,11 @@ fn draw_macro_strip(
         inner_rect.max,
     );
 
-    let macros: Vec<MacroInfo> = status
+    let macros: &[MacroInfo] = status
         .graph
         .as_ref()
-        .map(|graph| graph.macros.clone())
-        .unwrap_or_default();
+        .map(|graph| graph.macros.as_slice())
+        .unwrap_or(&[]);
 
     // Control row: Matrix (blue), Learn (yellow) and Learn MIDI CC (green) on the left; Add a
     // macro, Panic MIDI (red) and Capture Thumbnail on the right, with edge padding so nothing
@@ -18452,13 +18483,6 @@ fn draw_macro_strip(
     );
     right_controls_ui.set_clip_rect(right_controls_rect);
     right_controls_ui.spacing_mut().item_spacing.x = gap;
-    let capture_target = state.canvas.selected_node.and_then(|node_id| {
-        let graph = status.graph.as_ref()?;
-        let node = graph.nodes.iter().find(|node| node.id == node_id)?;
-        let editor = node.editor.clone()?;
-        let path = node.plugin_path.clone()?;
-        Some((node_id, editor, path, node.plugin_id.clone()))
-    });
     if macro_text_button(
         &mut right_controls_ui,
         MACRO_CAPTURE_BUTTON_ID,
@@ -18472,6 +18496,13 @@ fn draw_macro_strip(
     )
     .clicked()
     {
+        let capture_target = state.canvas.selected_node.and_then(|node_id| {
+            let graph = status.graph.as_ref()?;
+            let node = graph.nodes.iter().find(|node| node.id == node_id)?;
+            let editor = node.editor.clone()?;
+            let path = node.plugin_path.clone()?;
+            Some((node_id, editor, path, node.plugin_id.clone()))
+        });
         match capture_target {
             Some((node_id, editor, path, plugin_id)) => {
                 let cache_path = thumbnail_cache_path(&path, plugin_id.as_deref(), node_id);
@@ -18548,7 +18579,7 @@ fn draw_macro_strip(
                 if leading > 0.0 {
                     ui.add_space(leading);
                 }
-                for definition in &macros {
+                for definition in macros {
                     let armed =
                         state.learn_mode && state.learn_macro == Some(definition.id);
                     let column = ui.allocate_ui_with_layout(
@@ -20522,6 +20553,9 @@ fn poll_preset_task(
             state.canvas.module_collapsed.clear();
             state.canvas.sequencer_pages.clear();
             state.canvas.oscillator_animations.clear();
+            state.canvas.fm_operators.clear();
+            state.canvas.meter_levels.clear();
+            state.thumbnails.clear();
             state.canvas.menu = None;
             state.canvas.menu_rect = None;
             state.canvas.positions.clear();

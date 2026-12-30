@@ -257,8 +257,13 @@ where
                     let setter = ParamSetter::new(context.as_ref());
 
                     // Resize the native window when the in-app resize corner requested a new size.
-                    if let Some(new_size) = egui_state.requested_size.swap(None) {
-                        if context.request_resize() {
+                    // Keep `requested_size` visible while asking the host: nih-plug calls
+                    // `Editor::size()` synchronously inside `request_resize()` and must receive
+                    // the new size, not the previous one.
+                    if let Some(new_size) = egui_state.requested_size.load() {
+                        let accepted = context.request_resize();
+                        egui_state.requested_size.store(None);
+                        if accepted {
                             // `requested_size` and `EguiState::size` are logical points, while
                             // baseview's `Queue::resize` takes physical pixels.
                             let scale = egui_ctx.pixels_per_point();

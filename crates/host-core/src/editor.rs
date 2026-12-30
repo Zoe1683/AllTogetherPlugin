@@ -735,10 +735,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         let context = unsafe { &mut *context_ptr };
         match msg {
             WM_SIZE => {
-                if let Some(view) = context.view.as_mut() {
-                    let width = (lparam.0 & 0xffff) as i32;
-                    let height = ((lparam.0 >> 16) & 0xffff) as i32;
-                    view.on_resize(width, height);
+                let width = (lparam.0 & 0xffff) as i32;
+                let height = ((lparam.0 >> 16) & 0xffff) as i32;
+                // Minimized/hidden windows report 0x0; do not collapse the plugin view to 1x1,
+                // keep its last valid size until the window is restored.
+                if width > 0 && height > 0 {
+                    if let Some(view) = context.view.as_mut() {
+                        view.on_resize(width, height);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -747,6 +751,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // the synchronous WM_SIZE below reports the new size to the plugin view.
                 let width = (lparam.0 & 0xffff) as i32;
                 let height = ((lparam.0 >> 16) & 0xffff) as i32;
+                if width <= 0 || height <= 0 {
+                    // Minimized frame: keep the child's previous size.
+                    return LRESULT(0);
+                }
                 let mut client = RECT::default();
                 // SAFETY: `hwnd` is live and `client` is writable.
                 let same = unsafe { GetClientRect(hwnd, &mut client) }.as_bool()

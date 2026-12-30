@@ -557,27 +557,6 @@ impl CompiledMacros {
         }
     }
 
-    /// Resolves the summed and clamped target value for `parameter` from `assignments` and the
-    /// macro atomics. Returns `None` when no enabled assignment targets that parameter. This is
-    /// the exact rule used by the host plugin wrapper: contributions are added, then the sum is
-    /// clamped to `0..=1`.
-    pub fn resolve_parameter(&self, assignments: &[CompiledNodeMacro], parameter: ParamId) -> Option<f32> {
-        let mut sum = 0.0f32;
-        let mut any = false;
-        for assignment in assignments {
-            if assignment.parameter != parameter {
-                continue;
-            }
-            let Some(entry) = self.macros.get(assignment.macro_index) else {
-                continue;
-            };
-            if let Some(contribution) = assignment.contribution(entry.load()) {
-                sum += contribution;
-                any = true;
-            }
-        }
-        any.then(|| sanitize_unit(sum))
-    }
 }
 
 /// Sums enabled contributions from a `NodeMacroContext` for one target parameter, clamping the

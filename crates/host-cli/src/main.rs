@@ -174,6 +174,16 @@ where
     if opts.value.is_some() && opts.plain.is_some() {
         return Err("--value et --plain sont incompatibles".into());
     }
+    if let Some(value) = opts.value {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err("valeur normalisée invalide (nombre fini dans 0..=1 attendu)".into());
+        }
+    }
+    if let Some(plain) = opts.plain {
+        if !plain.is_finite() {
+            return Err("valeur brute invalide (nombre fini attendu)".into());
+        }
+    }
 
     Ok(ParsedArgs::Run(opts))
 }

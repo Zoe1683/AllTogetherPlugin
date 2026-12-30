@@ -412,22 +412,15 @@ pub(crate) struct HostedParamBinding {
 }
 
 /// Public description (for the user interface) of one generic host parameter slot.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ExposedParamInfo {
     /// Generic parameter index (`0..EXPOSED_PARAMETER_COUNT`, displayed as P1..P32).
     pub index: usize,
     /// Identifier of the plugin node this parameter belongs to (`None` when unbound).
     pub node_id: Option<NodeId>,
-    /// Display name of the plugin node this parameter belongs to.
-    pub node_name: String,
     /// Hosted parameter id, or `None` when this generic slot is not assigned.
     pub hosted_id: Option<ParamId>,
     pub title: String,
-    pub short_title: String,
-    pub units: String,
-    /// Plugin step count (`0` = continuous parameter).
-    pub step_count: i32,
     pub default_normalized: f64,
     /// Hosted parameter value read when the graph was built.
     pub current_value: f64,
@@ -440,12 +433,8 @@ impl ExposedParamInfo {
         Self {
             index,
             node_id: None,
-            node_name: String::new(),
             hosted_id: None,
             title: String::new(),
-            short_title: String::new(),
-            units: String::new(),
-            step_count: 0,
             default_normalized: 0.0,
             current_value: 0.0,
             display: String::new(),
@@ -454,7 +443,6 @@ impl ExposedParamInfo {
 }
 
 /// Public description of one hosted plugin parameter that can be targeted by a macro assignment.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct MacroParamInfo {
     pub id: ParamId,
@@ -704,7 +692,6 @@ impl HostedPluginInner {
         bypass: bool,
         transport: host_core::modules::TransportState,
     ) -> bool {
-        self.update_active_notes(midi_in);
         if bypass {
             return pass_through_block(inputs, outputs, midi_in, midi_out, num_samples);
         }
@@ -714,6 +701,7 @@ impl HostedPluginInner {
         if num_samples > self.max_block_size {
             return false;
         }
+        self.update_active_notes(midi_in);
         midi_out.clear();
         let mut buffers = ProcessBuffers {
             num_samples,
@@ -852,9 +840,6 @@ struct HostedPluginCore {
     /// Thread-safe main-thread callback service (uses the CLAP main handle, never the audio
     /// instance) so callbacks do not require pausing audio processing.
     host_callback_service: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Set by the loader when this core is retained in the next compiled graph: the old graph's
-    /// swap callback then preserves held notes instead of flushing them.
-    preserve_notes_for_swap: AtomicBool,
 }
 
 // SAFETY: `HostedPluginCore` is shared between the loader thread (which only clones/removes the
@@ -894,7 +879,6 @@ impl HostedPluginCore {
             host_callback_flag,
             restart_request_flag,
             host_callback_service,
-            preserve_notes_for_swap: AtomicBool::new(false),
             inner: UnsafeCell::new(HostedPluginInner {
                 plugin,
                 max_block_size,
@@ -982,11 +966,6 @@ impl HostedPluginCore {
         self.latency_change_flag
             .as_ref()
             .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
-    }
-
-    /// Consumes the "retained in next graph" flag on the audio thread during a graph swap.
-    fn take_preserve_notes_for_swap(&self) -> bool {
-        self.preserve_notes_for_swap.swap(false, Ordering::AcqRel)
     }
 
     /// Re-reads the plugin latency. Loader thread only, and only while the audio thread is paused
@@ -1205,19 +1184,29 @@ impl HostedPlugin {
             bypass,
             ..
         } = self;
+        let is_bypass = *bypass;
         // SAFETY: this wrapper belongs to the single active compiled graph being processed on
         // the audio thread; no other wrapper processes the same core concurrently.
         let inner = core.inner_mut();
-        inner.process(
+        let processed = inner.process(
             inputs,
             outputs,
             midi_in,
             midi_out,
             num_samples,
             param_changes.as_slice(),
-            *bypass,
+            is_bypass,
             transport,
-        )
+        );
+        if !processed && !is_bypass {
+            // The block was rejected or the plugin failed: forget what was considered delivered
+            // so the next successful block resends the current parameter values.
+            self.host_last.fill(f32::NAN);
+            for target in &mut self.macro_targets {
+                target.last = f32::NAN;
+            }
+        }
+        processed
     }
 
     fn all_notes_off(&mut self) {
@@ -1259,10 +1248,7 @@ impl GraphPluginNode for HostedPlugin {
     fn all_notes_off_on_graph_replace(&mut self) {
         // Always release the notes held by the plugin when the graph is replaced: an upstream
         // MIDI generator (arpeggiator, transpose, splitter, hosted MIDI plugin...) can disappear
-        // in the edit without emitting the NoteOffs it was supposed to send, and a retained core
-        // would then keep those notes sounding forever. The flag is still consumed so it cannot
-        // leak onto a later swap.
-        let _ = self.core.take_preserve_notes_for_swap();
+        // in the edit without emitting the NoteOffs it was supposed to send.
         self.core.inner_mut().flush_notes_off();
     }
 
@@ -1775,7 +1761,7 @@ impl SlotShared {
     }
 
     /// Asks the loader thread to add a plugin node for `path` at an automatic canvas position.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn request_add_plugin(&self, path: PathBuf) {
         self.request_add_plugin_at(path, None);
     }
@@ -1802,7 +1788,7 @@ impl SlotShared {
     }
 
     /// Asks the loader thread to add a mixer node with `lanes` lanes at an automatic position.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn request_add_mixer(&self, lanes: usize) {
         self.request_add_mixer_at(lanes, None);
     }
@@ -2085,14 +2071,12 @@ impl SlotShared {
         let old = self.active.swap(staged, Ordering::AcqRel);
         if !old.is_null() {
             // Only the audio thread ever stores a non-null pointer in `retired` (the loader only
-            // clears it), and this single-threaded audio code checked it was null above. The
-            // exchange therefore cannot fail; if that invariant were ever broken, leaking the
-            // pointer is preferable to dropping a graph on the audio thread.
-            let stored = self
+            // clears it), and this single-threaded audio code checked it was null above. If that
+            // invariant were ever broken, leave the raw pointer leaked rather than dropping a
+            // graph on the audio thread or panicking in a debug build.
+            let _ = self
                 .retired
-                .compare_exchange(null_mut(), old, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
-            debug_assert!(stored, "retired slot unexpectedly occupied");
+                .compare_exchange(null_mut(), old, Ordering::AcqRel, Ordering::Acquire);
         }
         true
     }
@@ -5034,11 +5018,21 @@ impl Loader {
                     });
                     if let Err(message) = self.rebuild(true, false) {
                         restored_ok = false;
+                        // The restored macros were routed into the pool above; keep their value
+                        // atomics alive until the audio thread is parked before dropping them,
+                        // because lock-free router callbacks may still hold a pointer to them.
+                        let failed_macro_values: Vec<Arc<AtomicU32>> = self
+                            .plan
+                            .macros
+                            .iter()
+                            .map(|definition| Arc::clone(&definition.value))
+                            .collect();
                         self.plan = backup_plan;
                         self.built_plan = backup_built_plan;
                         self.accept_host_snapshot = false;
                         self.pending_warnings.clear();
                         self.route_macro_pool();
+                        self.macro_router.retire(failed_macro_values);
                         self.report_error(message);
                     }
                 } else {
@@ -5855,12 +5849,8 @@ impl Loader {
                 plugin.exposed.push(ExposedParamInfo {
                     index: next_slot,
                     node_id: Some(plugin.node_id),
-                    node_name: plugin.display_name.clone(),
                     hosted_id: Some(param.id),
                     title: param.title.clone(),
-                    short_title: param.short_title.clone(),
-                    units: param.units.clone(),
-                    step_count: param.step_count,
                     default_normalized: param.default_normalized,
                     current_value,
                     display,
@@ -5957,12 +5947,8 @@ impl Loader {
                 exposed.push(ExposedParamInfo {
                     index: next_slot,
                     node_id: Some(plan_node.id),
-                    node_name: plan_node.name.clone(),
                     hosted_id: Some(id),
                     title: descriptor.title().to_string(),
-                    short_title: descriptor.short_title().to_string(),
-                    units: descriptor.units.to_string(),
-                    step_count: descriptor.step_count,
                     default_normalized: f64::from(descriptor.default_normalized),
                     current_value: f64::from(current),
                     display: module_parameter_display(kind, id, current),
@@ -6716,17 +6702,6 @@ impl Loader {
         // the new mapping.
         self.route_macro_pool();
         self.shared.set_latency_samples(total_latency_samples);
-        // Tell the old graph's wrappers which cores survive into the new graph so a swap
-        // preserves their held notes; removed/reloaded cores flush their notes as before.
-        for (node_id, old_live) in &self.live_plugins {
-            let retained = new_live
-                .get(node_id)
-                .is_some_and(|new_live| Arc::ptr_eq(&old_live.core, &new_live.core));
-            old_live
-                .core
-                .preserve_notes_for_swap
-                .store(retained, Ordering::Release);
-        }
         self.shared.publish(compiled);
         self.live_plugins = new_live;
         self.plan.connections = kept_connections;
@@ -6983,7 +6958,7 @@ impl PluginSlot {
     ///
     /// Audio-thread rules: no allocation, no blocking lock, no I/O, no logging, no `unwrap()`.
     /// The only synchronization is atomic loads/swaps on the slot pointers.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn process_block(
         &mut self,
         channels: &mut [&mut [f32]],
@@ -6996,7 +6971,7 @@ impl PluginSlot {
     /// Processes one host block with the DAW auxiliary sidechain input channels (up to 2
     /// channels; missing channels are treated as silence) feeding the Input node's sidechain
     /// output port.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn process_block_with_sidechain(
         &mut self,
         channels: &mut [&mut [f32]],
@@ -7037,7 +7012,7 @@ impl PluginSlot {
     /// Processes one host block with the DAW-automated macro pool values (first
     /// [`MACRO_POOL_COUNT`] macros). Values are copied into the shared macro atomics before the
     /// graph runs; macros outside the pool already live in their atomics (set by the UI).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn process_block_with_macros(
         &mut self,
         channels: &mut [&mut [f32]],
@@ -7096,6 +7071,12 @@ impl PluginSlot {
         }
 
         if num_samples == 0 || channels.is_empty() {
+            // No audio/plugin work happens in this block. Acknowledge a pending state-capture
+            // pause immediately so a host sending zero-sample blocks while stopped cannot make
+            // project save/preset export time out.
+            if shared.pause_requested.load(Ordering::Acquire) {
+                shared.audio_paused.store(true, Ordering::Release);
+            }
             return;
         }
 
@@ -7161,6 +7142,9 @@ impl PluginSlot {
             // so it cannot fire unexpectedly against a graph installed later.
             *pending_all_notes_off = false;
             shared.midi_panic_requested.store(false, Ordering::Release);
+            if shared.pause_requested.load(Ordering::Acquire) {
+                shared.audio_paused.store(true, Ordering::Release);
+            }
             return;
         }
         if fade.gain <= 0.0 && fade.target <= 0.0 {
@@ -7177,15 +7161,24 @@ impl PluginSlot {
         let main_channels = channels.len().min(dry_scratch.len());
         for channel_index in 0..main_channels {
             let Some(source) = channels[channel_index].get(..num_samples) else {
+                if shared.pause_requested.load(Ordering::Acquire) {
+                    shared.audio_paused.store(true, Ordering::Release);
+                }
                 return;
             };
             let Some(target) = dry_scratch[channel_index].get_mut(..num_samples) else {
+                if shared.pause_requested.load(Ordering::Acquire) {
+                    shared.audio_paused.store(true, Ordering::Release);
+                }
                 return;
             };
             target.copy_from_slice(source);
         }
         for (channel_index, scratch) in sidechain_scratch.iter_mut().enumerate() {
             let Some(target) = scratch.get_mut(..num_samples) else {
+                if shared.pause_requested.load(Ordering::Acquire) {
+                    shared.audio_paused.store(true, Ordering::Release);
+                }
                 return;
             };
             match sidechain
@@ -7453,7 +7446,7 @@ mod tests {
         graph
             .params
             .iter()
-            .find(|param| param.node_name == name && param.title == title)
+            .find(|param| param.node_id == Some(node_id) && param.title == title)
             .map(|param| param.index)
             .unwrap_or_else(|| panic!("no {title} parameter for node {name}"))
     }
@@ -9517,7 +9510,7 @@ mod tests {
         let restored_gain = restored
             .params
             .iter()
-            .find(|param| param.title == "Gain" && param.node_name == restored_node.name)
+            .find(|param| param.title == "Gain" && param.node_id == Some(restored_node.id))
             .expect("Gain parameter restored");
         assert!((restored_gain.current_value - 0.75).abs() < 1e-6);
         assert_eq!(slot2.persisted_patch().snapshot().title, "Mon preset exporté");
@@ -9777,34 +9770,20 @@ mod tests {
         assert!(!status.can_redo, "redo history must be cleared after restore");
 
         // Host parameter values restored by nih-plug were reapplied to the hosted plugins.
-        let gain_name = expected
-            .nodes
-            .iter()
-            .find(|node| node.id == gain_vst3_id)
-            .unwrap()
-            .name
-            .clone();
         let restored_gain = restored
             .params
             .iter()
-            .find(|param| param.node_name == gain_name && param.title == "Gain")
+            .find(|param| param.node_id == Some(gain_vst3_id) && param.title == "Gain")
             .expect("restored Gain parameter");
         assert!(
             (restored_gain.current_value - 0.75).abs() < 1e-6,
             "expected gain.vst3 Gain = 0.75, got {}",
             restored_gain.current_value
         );
-        let sine_name = expected
-            .nodes
-            .iter()
-            .find(|node| node.id == sine_id)
-            .unwrap()
-            .name
-            .clone();
         let restored_use_midi = restored
             .params
             .iter()
-            .find(|param| param.node_name == sine_name && param.title == "Use MIDI")
+            .find(|param| param.node_id == Some(sine_id) && param.title == "Use MIDI")
             .expect("restored Use MIDI parameter");
         assert!(
             (restored_use_midi.current_value - 1.0).abs() < 1e-6,

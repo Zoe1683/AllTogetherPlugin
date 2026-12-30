@@ -227,17 +227,6 @@ pub struct DiscoveredPlugin {
     pub format: PluginFormat,
 }
 
-/// Outcome of scanning one plugin module in its child process.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScanOneOutcome {
-    /// Metadata for one or more plugin classes exposed by the module.
-    Success(Vec<ScannedPlugin>),
-    /// The child process crashed, timed out or reported an error.
-    Failed(String),
-    /// The scan was cancelled by the caller before this plugin finished.
-    Cancelled,
-}
-
 /// Internal outcome of one scan attempt, keeping timeouts distinct from other failures so the
 /// caller can retry them with a larger timeout.
 enum ScanAttempt {
@@ -378,19 +367,33 @@ pub fn discover_plugins(folders: &[PathBuf]) -> Vec<DiscoveredPlugin> {
     let mut unique = Vec::new();
     for plugin in found {
         let canonical = fs::canonicalize(&plugin.path).unwrap_or_else(|_| plugin.path.clone());
-        let key = canonical.to_string_lossy().to_lowercase();
+        // Windows filesystems are case-insensitive; Linux/macOS paths may contain distinct
+        // files that differ only by case.
+        let key = {
+            let text = canonical.to_string_lossy();
+            if cfg!(windows) {
+                text.to_lowercase()
+            } else {
+                text.into_owned()
+            }
+        };
         if seen.insert(key) {
             unique.push(plugin);
         }
     }
-    unique.sort_by(|left, right| {
-        let left_key = left.path.to_string_lossy().to_lowercase();
-        let right_key = right.path.to_string_lossy().to_lowercase();
+    let mut keyed: Vec<(DiscoveredPlugin, String)> = unique
+        .into_iter()
+        .map(|plugin| {
+            let key = plugin.path.to_string_lossy().to_lowercase();
+            (plugin, key)
+        })
+        .collect();
+    keyed.sort_by(|(left, left_key), (right, right_key)| {
         left_key
-            .cmp(&right_key)
+            .cmp(right_key)
             .then_with(|| left.path.cmp(&right.path))
     });
-    unique
+    keyed.into_iter().map(|(plugin, _)| plugin).collect()
 }
 
 fn collect_plugins_in(dir: &Path, depth: usize, out: &mut Vec<DiscoveredPlugin>) {
@@ -407,28 +410,34 @@ fn collect_plugins_in(dir: &Path, depth: usize, out: &mut Vec<DiscoveredPlugin>)
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        // Do not follow directory symlinks (avoids symlink loops and duplicates).
-        if file_type.is_symlink() {
-            continue;
-        }
+        // Accept symlinked plugin files/bundles, but never recurse into directory symlinks
+        // (avoids symlink loops and duplicate scans).
+        let (is_file, is_dir, is_symlink) = if file_type.is_symlink() {
+            let Ok(target) = fs::metadata(&path) else {
+                continue;
+            };
+            (target.is_file(), target.is_dir(), true)
+        } else {
+            (file_type.is_file(), file_type.is_dir(), false)
+        };
         if let Some(format) = plugin_format_from_path(&path) {
             match format {
                 PluginFormat::Vst3 => {
-                    if file_type.is_dir() || file_type.is_file() {
+                    if is_dir || is_file {
                         out.push(DiscoveredPlugin { path, format });
                     }
                     // A VST3 bundle is scanned as a whole; never descend into Contents/.
                     continue;
                 }
                 PluginFormat::Clap => {
-                    if file_type.is_file() {
+                    if is_file {
                         out.push(DiscoveredPlugin { path, format });
                     }
                     continue;
                 }
             }
         }
-        if file_type.is_dir() {
+        if is_dir && !is_symlink {
             collect_plugins_in(&path, depth + 1, out);
         }
     }
@@ -663,21 +672,7 @@ fn failure_with_stderr(reason: String, stderr: &str) -> String {
 /// The scanner binary is invoked as `together-plugin-scan --plugin <path> --output <file>`; writing
 /// the JSON result to a temp file keeps plugin stdout/stderr noise from corrupting the output. On
 /// timeout or cancellation the child is killed. Any crash of the child process is reported as
-/// [`ScanOneOutcome::Failed`] and never propagates to this process.
-pub fn scan_plugin_process(
-    scanner_exe: &Path,
-    plugin: &DiscoveredPlugin,
-    timeout: Duration,
-    cancel: &(dyn Fn() -> bool + Sync),
-) -> ScanOneOutcome {
-    match scan_plugin_attempt(scanner_exe, plugin, timeout, cancel) {
-        ScanAttempt::Success(plugins) => ScanOneOutcome::Success(plugins),
-        ScanAttempt::Failed(reason) => ScanOneOutcome::Failed(reason),
-        ScanAttempt::TimedOut(timed_out) => ScanOneOutcome::Failed(timeout_message(timed_out)),
-        ScanAttempt::Cancelled => ScanOneOutcome::Cancelled,
-    }
-}
-
+/// [`ScanAttempt::Failed`] and never propagates to this process.
 fn scan_plugin_attempt(
     scanner_exe: &Path,
     plugin: &DiscoveredPlugin,

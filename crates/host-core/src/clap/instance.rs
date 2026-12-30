@@ -123,10 +123,17 @@ impl ClapParamMeta {
             0.0
         };
         let range = self.max - self.min;
-        if range.is_finite() {
-            self.min + normalized * range
+        if !range.is_finite() || range <= 0.0 {
+            return self.min;
+        }
+        if self.info.step_count > 0 {
+            // Stepped/bool parameters only accept discrete plain values; round to the nearest
+            // legal step instead of sending fractional values between steps.
+            let steps = self.info.step_count as f64;
+            let step = (normalized * steps).round().clamp(0.0, steps);
+            self.min + (step / steps) * range
         } else {
-            self.min
+            self.min + normalized * range
         }
     }
 }
@@ -1008,20 +1015,35 @@ impl PluginInstanceTrait for ClapInstance {
 
         // Refresh the audio port layout and parameter metadata while the plugin is inactive
         // (this also picks up a parameter rescan requested while the plugin was processing).
-        let (input_buses, output_buses, params) = {
+        let (
+            input_buses,
+            output_buses,
+            params,
+            midi_input_ports,
+            midi_output_ports,
+            midi_input_dialects,
+        ) = {
             let mut guard = self.main.lock();
             let plugin = guard
                 .as_mut()
                 .ok_or(HostError::InvalidState(tr("the CLAP plugin is unloaded", "le plugin CLAP est déchargé")))?;
+            let (midi_input_ports, midi_input_dialects) = query_midi_ports(plugin, true)?;
+            let (midi_output_ports, _) = query_midi_ports(plugin, false)?;
             (
                 query_audio_buses(plugin, true)?,
                 query_audio_buses(plugin, false)?,
                 query_parameters(plugin)?,
+                midi_input_ports,
+                midi_output_ports,
+                midi_input_dialects,
             )
         };
         self.input_buses = input_buses;
         self.output_buses = output_buses;
         self.params = params;
+        self.midi_input_ports = midi_input_ports;
+        self.midi_output_ports = midi_output_ports;
+        self.midi_input_dialects = midi_input_dialects;
         self.params_rescanned.store(false, Ordering::Release);
 
         let input_channel_counts: Vec<usize> = self
@@ -1046,7 +1068,8 @@ impl PluginInstanceTrait for ClapInstance {
         self.output_ports = AudioPorts::with_capacity(total_out, output_channel_counts.len());
         self.input_events = EventBuffer::with_capacity(EVENT_CAPACITY);
         self.output_events = BoundedOutputEvents::with_capacity(EVENT_CAPACITY);
-        self.pending_set.clear();
+        // Keep `pending_set`: values set while the plugin had no inactive handle are delivered
+        // as input events on the first block after activation instead of being lost.
         self.max_block_size = max_block_size;
         self.sample_rate = sample_rate;
         self.input_channel_counts = input_channel_counts;
@@ -1555,7 +1578,7 @@ impl PluginInstanceTrait for ClapInstance {
     }
 
     fn set_state(&mut self, data: &[u8]) -> Result<()> {
-        self.with_plugin(|plugin| {
+        let result = self.with_plugin(|plugin| {
             let ext: Option<PluginState> = {
                 let shared = plugin.plugin_shared_handle();
                 shared.get_extension::<PluginState>()
@@ -1567,7 +1590,12 @@ impl PluginInstanceTrait for ClapInstance {
             let mut cursor: &[u8] = data;
             ext.load(&handle, &mut cursor)
                 .map_err(|_| HostError::ClapCall("clap_plugin_state.load"))
-        })
+        });
+        if result.is_ok() {
+            // Restored state must not be overwritten by parameter sets queued before the load.
+            self.pending_set.clear();
+        }
+        result
     }
 
     fn has_editor(&self) -> bool {

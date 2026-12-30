@@ -941,16 +941,11 @@ impl Graph {
         Ok(())
     }
 
-    /// Topological order of the nodes (returns indices into [`Graph::nodes`]).
+    /// Topological order including implicit edges (used to run modulator modules before the
+    /// nodes whose parameters they modulate).
     ///
     /// Kahn's algorithm with a deterministic tie-break on node order; returns
     /// [`GraphError::Cycle`] if the graph contains a cycle.
-    pub fn topological_order(&self) -> Result<Vec<usize>, GraphError> {
-        self.topological_order_with_edges(&[])
-    }
-
-    /// Topological order including implicit edges (used to run modulator modules before the
-    /// nodes whose parameters they modulate).
     pub fn topological_order_with_edges(
         &self,
         extra_edges: &[(NodeId, NodeId)],
@@ -1366,7 +1361,6 @@ impl Graph {
             };
             nodes.push(CompiledNode {
                 id: node.id,
-                name: node.name.clone(),
                 kind,
                 input_port_channels: node.audio_inputs.clone(),
                 output_port_channels: node.audio_outputs.clone(),
@@ -1673,8 +1667,6 @@ enum CompiledKind {
 
 struct CompiledNode {
     id: NodeId,
-    #[allow(dead_code)]
-    name: String,
     kind: CompiledKind,
     input_port_channels: Vec<usize>,
     output_port_channels: Vec<usize>,
@@ -1887,6 +1879,11 @@ impl CompiledGraph {
             return false;
         }
         let n = num_samples;
+        // Validate every output slice before running any node so a too-short buffer cannot leave
+        // plugins partially processed and earlier channels already written.
+        if output.iter().any(|channel| channel.len() < n) {
+            return false;
+        }
         let Self {
             nodes,
             input_buffers,

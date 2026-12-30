@@ -426,7 +426,25 @@ impl Editor for GuiContextCaptureEditor {
         // Live, etc.) do not expose the editor as a direct/descendant child of the HWND passed to
         // `attached`/`set_parent`, so a parent-only `EnumChildWindows` can miss it.
         let windows_before = shortcuts::baseview_windows_in_current_process();
-        let inner = self.inner.spawn(parent, context);
+        // GPU initialization inside the renderer can panic (for example when no suitable adapter
+        // is available). Catch it here so it never unwinds through the DAW's VST3/CLAP call and
+        // clean up the context/thread state installed above instead of leaking it.
+        let inner = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.spawn(parent, context)
+        })) {
+            Ok(inner) => inner,
+            Err(_) => {
+                {
+                    let mut guard = lock_gui_context(&self.gui_context);
+                    *guard = None;
+                }
+                if editor_ui_thread_installed {
+                    host_core::uninstall_editor_ui_thread();
+                }
+                nih_plug::log::error!("AllTogetherPlugin: editor spawn panicked");
+                return Box::new(());
+            }
+        };
         let editor_hwnd = shortcuts::new_baseview_window(&windows_before, parent_hwnd);
         // Hosted editor windows are owned by the DAW's main window (the root owner of the window
         // REAPER/hosts provide for our editor), like the DAW's own FX windows, so focusing them

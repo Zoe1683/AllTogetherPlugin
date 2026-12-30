@@ -690,8 +690,11 @@ fn sanitize_normalized(value: f32) -> f32 {
 
 #[inline]
 fn param(parameters: &[f32], id: ParamId) -> f32 {
+    let Some(index) = id.checked_sub(1).map(|value| value as usize) else {
+        return 0.0;
+    };
     parameters
-        .get(id.saturating_sub(1) as usize)
+        .get(index)
         .copied()
         .map(sanitize_normalized)
         .unwrap_or(0.0)
@@ -4911,7 +4914,9 @@ impl SplitterRule {
                     && velocity <= self.velocity_max
             }
             MidiEvent::NoteOff { .. } => self.notes,
-            MidiEvent::PolyPressure { .. } => self.notes,
+            MidiEvent::PolyPressure { key, .. } => {
+                self.notes && key >= self.key_min && key <= self.key_max
+            }
             MidiEvent::ControlChange { .. }
             | MidiEvent::ChannelPressure { .. }
             | MidiEvent::ProgramChange { .. } => self.cc,
@@ -5378,15 +5383,21 @@ impl ModuleControl {
 
     /// Current normalized base value of parameter `id`.
     pub fn parameter(&self, id: ParamId) -> f32 {
+        let Some(index) = id.checked_sub(1).map(|value| value as usize) else {
+            return 0.0;
+        };
         self.parameters
-            .get(id.saturating_sub(1) as usize)
+            .get(index)
             .map(|slot| sanitize_normalized(f32::from_bits(slot.load(Ordering::Acquire))))
             .unwrap_or(0.0)
     }
 
     /// Sets normalized base value of parameter `id`; returns `false` when `id` is unknown.
     pub fn set_parameter(&self, id: ParamId, normalized: f32) -> bool {
-        let Some(slot) = self.parameters.get(id.saturating_sub(1) as usize) else {
+        let Some(index) = id.checked_sub(1).map(|value| value as usize) else {
+            return false;
+        };
+        let Some(slot) = self.parameters.get(index) else {
             return false;
         };
         slot.store(sanitize_normalized(normalized).to_bits(), Ordering::Release);

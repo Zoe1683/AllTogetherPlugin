@@ -258,18 +258,28 @@ impl HostParamValueQueue {
         unsafe { (*self.state.get()).id }
     }
 
-    fn add_point_internal(&self, sample_offset: i32, value: ParamValue) -> bool {
+    fn add_point_internal(&self, sample_offset: i32, value: ParamValue) -> Option<usize> {
         // SAFETY: the host is the only accessor while building the block's parameter changes.
         let state = unsafe { &mut *self.state.get() };
         if state.count >= HOST_PARAM_QUEUE_POINT_CAPACITY {
-            return false;
+            return None;
         }
-        state.points[state.count] = ParamPoint {
+        // VST3 expects points in ascending sample-offset order. Host parameter changes and
+        // mapped MIDI events can target the same parameter, so insert in order (stable for equal
+        // offsets) instead of appending.
+        let position = state.points[..state.count]
+            .iter()
+            .position(|point| point.sample_offset > sample_offset)
+            .unwrap_or(state.count);
+        if position < state.count {
+            state.points.copy_within(position..state.count, position + 1);
+        }
+        state.points[position] = ParamPoint {
             sample_offset,
             value,
         };
         state.count += 1;
-        true
+        Some(position)
     }
 }
 
@@ -320,15 +330,13 @@ impl IParamValueQueueTrait for HostParamValueQueue {
         if !value.is_finite() {
             return kInvalidArgument;
         }
-        if !self.add_point_internal(sampleOffset, value.clamp(0.0, 1.0)) {
+        let Some(new_index) = self.add_point_internal(sampleOffset, value.clamp(0.0, 1.0)) else {
             return kResultFalse;
-        }
-        // SAFETY: the caller passes a writable int32 when non-null.
-        let new_index = unsafe { (*self.state.get()).count as int32 - 1 };
+        };
         if !index.is_null() {
             // SAFETY: checked non-null above.
             unsafe {
-                *index = new_index;
+                *index = new_index as int32;
             }
         }
         kResultOk
@@ -398,7 +406,7 @@ impl HostParameterChanges {
         let active = state.count;
         for entry in state.queues.iter().take(active) {
             if entry.wrapper.parameter_id_internal() == id {
-                return entry.wrapper.add_point_internal(offset, value);
+                return entry.wrapper.add_point_internal(offset, value).is_some();
             }
         }
         if active >= state.queues.len() {
@@ -406,7 +414,7 @@ impl HostParameterChanges {
         }
         let entry = &mut state.queues[active];
         entry.wrapper.reset(id);
-        if !entry.wrapper.add_point_internal(offset, value) {
+        if entry.wrapper.add_point_internal(offset, value).is_none() {
             return false;
         }
         state.count = active + 1;
@@ -620,7 +628,8 @@ impl IBStreamTrait for MemoryStream {
             return kInvalidArgument;
         }
         let data = self.data.borrow();
-        let pos = self.position.get().min(data.len());
+        let raw_pos = self.position.get();
+        let pos = raw_pos.min(data.len());
         let count = (numBytes as usize).min(data.len() - pos);
         if count > 0 {
             // SAFETY: the caller guarantees `buffer` is writable for `numBytes` bytes and
@@ -633,7 +642,8 @@ impl IBStreamTrait for MemoryStream {
                 );
             }
         }
-        self.position.set(pos + count);
+        // Preserve a position past EOF instead of rewinding it to the end of the data.
+        self.position.set(raw_pos.saturating_add(count));
         if !numBytesRead.is_null() {
             // SAFETY: checked non-null above; VST3 contract passes a writable int32.
             unsafe {
@@ -779,6 +789,23 @@ mod tests {
         };
         assert_eq!(res, kResultOk);
         assert_eq!(pos, 3);
+        // Reading past EOF reports zero bytes and must not rewind the stored position.
+        // SAFETY: stream is valid and pos is a writable i64.
+        let res = unsafe {
+            stream.seek(10, IBStream_::IStreamSeekMode_::kIBSeekSet as i32, &mut pos)
+        };
+        assert_eq!(res, kResultOk);
+        assert_eq!(pos, 10);
+        let mut buf = [0u8; 2];
+        let mut read = -1i32;
+        // SAFETY: stream is valid and buf is writable for 2 bytes.
+        let res = unsafe { stream.read(buf.as_mut_ptr() as *mut c_void, 2, &mut read) };
+        assert_eq!(res, kResultOk);
+        assert_eq!(read, 0);
+        // SAFETY: stream is valid and pos is a writable i64.
+        let res = unsafe { stream.tell(&mut pos) };
+        assert_eq!(res, kResultOk);
+        assert_eq!(pos, 10);
     }
 
     #[test]
@@ -896,6 +923,33 @@ mod tests {
                 .expect("queue");
             assert_eq!(queue.getParameterId(), 20);
             assert_eq!(queue.getPointCount(), 1);
+        }
+    }
+
+    #[test]
+    fn parameter_changes_insert_points_in_ascending_offset_order() {
+        let wrapper = ComWrapper::new(HostParameterChanges::new(2).expect("changes"));
+        let changes = wrapper
+            .to_com_ptr::<IParameterChanges>()
+            .expect("IParameterChanges pointer");
+        wrapper.reset();
+        assert!(wrapper.push(10, 0.2, 100, 256));
+        assert!(wrapper.push(10, 0.3, 5, 256));
+        assert!(wrapper.push(10, 0.4, 100, 256));
+        // SAFETY: changes is valid for the duration of the test.
+        unsafe {
+            assert_eq!(changes.getParameterCount(), 1);
+            let queue = ComRef::<IParamValueQueue>::from_raw(changes.getParameterData(0))
+                .expect("queue");
+            assert_eq!(queue.getPointCount(), 3);
+            let mut offset = -1i32;
+            let mut value = -1.0f64;
+            assert_eq!(queue.getPoint(0, &mut offset, &mut value), kResultOk);
+            assert_eq!((offset, value), (5, 0.3));
+            assert_eq!(queue.getPoint(1, &mut offset, &mut value), kResultOk);
+            assert_eq!((offset, value), (100, 0.2));
+            assert_eq!(queue.getPoint(2, &mut offset, &mut value), kResultOk);
+            assert_eq!((offset, value), (100, 0.4));
         }
     }
 }

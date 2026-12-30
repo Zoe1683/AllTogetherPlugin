@@ -1681,14 +1681,16 @@ impl PluginInstance for Vst3Instance {
                 unsafe { controller.setComponentState(stream) }
             },
         )?;
-        restore_optional_stream(
-            controller_bytes.to_vec(),
-            "IEditController::setState",
-            |stream| {
-                // SAFETY: stream is a valid IBStream pointer for the duration of this call.
-                unsafe { controller.setState(stream) }
-            },
-        )?;
+        if !controller_bytes.is_empty() {
+            restore_optional_stream(
+                controller_bytes.to_vec(),
+                "IEditController::setState",
+                |stream| {
+                    // SAFETY: stream is a valid IBStream pointer for the duration of this call.
+                    unsafe { controller.setState(stream) }
+                },
+            )?;
+        }
         self.refresh_midi_mapping();
         Ok(())
     }

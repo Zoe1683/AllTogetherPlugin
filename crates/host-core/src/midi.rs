@@ -149,11 +149,6 @@ impl MidiEvent {
         matches!(self, MidiEvent::NoteOn { .. } | MidiEvent::NoteOff { .. })
     }
 
-    /// Whether this event carries a key/velocity pair (notes and polyphonic pressure).
-    pub fn is_key_event(&self) -> bool {
-        self.key().is_some()
-    }
-
     /// Whether this event releases notes (NoteOff, CC 120 All Sound Off, CC 123 All Notes Off).
     pub fn is_note_release(&self) -> bool {
         matches!(
@@ -208,7 +203,13 @@ pub fn push_midi_event_bounded(
     let any_note = destination
         .iter()
         .position(|stored| matches!(stored, MidiEvent::NoteOn { .. }));
-    let Some(index) = same_note.or(any_note) else {
+    let index = same_note
+        .or(any_note)
+        // No queued NoteOn can be cancelled (for example the buffer is full of CC events, or
+        // the note was started in an earlier block): replace a non-release event instead of
+        // dropping the release and leaving a downstream synth with a stuck note.
+        .or_else(|| destination.iter().position(|stored| !stored.is_note_release()));
+    let Some(index) = index else {
         return false;
     };
     destination.remove(index);
@@ -266,5 +267,30 @@ mod tests {
         let mut empty = Vec::new();
         assert!(!push_midi_event_bounded(&mut empty, note_on(0, 1), 4));
         assert_eq!(empty.capacity(), 0);
+    }
+
+    #[test]
+    fn bounded_push_keeps_release_when_no_note_on_is_queued() {
+        let cc = |controller: u8| MidiEvent::ControlChange {
+            offset: 0,
+            channel: 0,
+            controller,
+            value: 1,
+        };
+        let mut buffer = Vec::with_capacity(2);
+        assert!(push_midi_event_bounded(&mut buffer, cc(1), 2));
+        assert!(push_midi_event_bounded(&mut buffer, cc(2), 2));
+        assert!(!push_midi_event_bounded(&mut buffer, cc(3), 2));
+        // The note was started in an earlier block, so no queued NoteOn matches; the release
+        // still replaces a queued CC instead of being dropped.
+        assert!(push_midi_event_bounded(
+            &mut buffer,
+            MidiEvent::note_off(1, 0, 60),
+            2
+        ));
+        assert!(buffer
+            .iter()
+            .any(|event| matches!(event, MidiEvent::NoteOff { key: 60, .. })));
+        assert_eq!(buffer.len(), 2);
     }
 }
