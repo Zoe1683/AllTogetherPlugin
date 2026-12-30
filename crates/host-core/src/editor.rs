@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::mem::zeroed;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -1521,6 +1521,10 @@ fn window_owns_screen_point(hwnd: HWND, point: POINT) -> bool {
     false
 }
 
+/// Monotonic suffix for temporary capture files. `SystemTime` may have a coarse resolution on
+/// Windows, so two captures in the same process could otherwise pick the same temporary path.
+static CAPTURE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn capture_window(hwnd_raw: isize, path: &Path) -> Result<(), String> {
     let hwnd = HWND(hwnd_raw);
     let mut client = RECT::default();
@@ -1609,34 +1613,24 @@ fn capture_window(hwnd_raw: isize, path: &Path) -> Result<(), String> {
         let mut origin = POINT::default();
         // SAFETY: `hwnd` is live and `origin` is writable for one POINT.
         if unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
-            // Only read screen pixels when our window is actually visible at those points;
-            // otherwise an occluded or hidden plugin would capture another window's content
-            // (wrong thumbnail).
-            let samples = [
-                POINT {
-                    x: origin.x + width / 2,
-                    y: origin.y + height / 2,
-                },
-                POINT {
-                    x: origin.x + width / 4,
-                    y: origin.y + height / 4,
-                },
-                POINT {
-                    x: origin.x + (width * 3) / 4,
-                    y: origin.y + height / 4,
-                },
-                POINT {
-                    x: origin.x + width / 4,
-                    y: origin.y + (height * 3) / 4,
-                },
-                POINT {
-                    x: origin.x + (width * 3) / 4,
-                    y: origin.y + (height * 3) / 4,
-                },
+            // Only read screen pixels when our window is actually visible over its whole client
+            // area; otherwise an occluded or hidden plugin would capture another window's content
+            // (wrong thumbnail). Nine sample points catch full and partial occlusions while
+            // staying cheap on the UI thread.
+            let xs = [
+                origin.x + width / 4,
+                origin.x + width / 2,
+                origin.x + (width * 3) / 4,
             ];
-            let fully_visible = samples
-                .iter()
-                .all(|point| window_owns_screen_point(hwnd, *point));
+            let ys = [
+                origin.y + height / 4,
+                origin.y + height / 2,
+                origin.y + (height * 3) / 4,
+            ];
+            let fully_visible = ys.iter().all(|&y| {
+                xs.iter()
+                    .all(|&x| window_owns_screen_point(hwnd, POINT { x, y }))
+            });
             if fully_visible {
                 // SAFETY: `screen_dc` is valid and `origin` is the client origin in screen
                 // pixels.
@@ -1718,12 +1712,15 @@ fn capture_window(hwnd_raw: isize, path: &Path) -> Result<(), String> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("thumbnail.png");
-        let unique = std::time::SystemTime::now()
+        let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let temp_path =
-            parent.join(format!(".{file_name}.{}.{unique}.tmp", std::process::id()));
+        let sequence = CAPTURE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(
+            ".{file_name}.{}.{timestamp}.{sequence}.tmp",
+            std::process::id()
+        ));
         if let Err(err) = image.save_with_format(&temp_path, image::ImageFormat::Png) {
             let _ = std::fs::remove_file(&temp_path);
             return Err(crate::tr_fmt!(

@@ -1590,9 +1590,6 @@ struct ThumbnailEntry {
     /// path for several plugins, so the thumbnail cache key must include the class id.
     plugin_id: Option<String>,
     texture: Option<egui::TextureHandle>,
-    /// File the current texture was loaded from: the node's own capture when available, else
-    /// the shared per-plugin preview.
-    source_path: Option<PathBuf>,
     source_mtime: Option<SystemTime>,
     /// Last time the on-disk thumbnail file was stat'ed (throttled so continuous repaints do
     /// not hit the filesystem every frame).
@@ -4723,11 +4720,7 @@ fn cancel_drag(canvas: &mut CanvasState, graph: &GraphInfo) {
 // Thumbnails
 // ---------------------------------------------------------------------------------------------
 
-fn thumbnail_cache_path(
-    plugin_path: &Path,
-    plugin_id: Option<&str>,
-    node: Option<NodeId>,
-) -> PathBuf {
+fn thumbnail_cache_path(plugin_path: &Path, plugin_id: Option<&str>, node: NodeId) -> PathBuf {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     plugin_path.to_string_lossy().to_lowercase().hash(&mut hasher);
     // Shell modules (Waves WaveShell, multi-plugin CLAP libraries) expose several plugins from
@@ -4739,12 +4732,10 @@ fn thumbnail_cache_path(
         .to_ascii_lowercase()
         .hash(&mut hasher);
     // Several instances of the same plugin can show different content (presets, instruments).
-    // Key captures by node id so each node keeps its own thumbnail; `None` is the legacy shared
-    // per-plugin preview used only as a fallback until the node has been captured.
-    if let Some(node) = node {
-        "\0".hash(&mut hasher);
-        node.hash(&mut hasher);
-    }
+    // Key captures by node id so each node keeps its own thumbnail and never reuses another
+    // instance's capture (which could show the wrong interface state).
+    "\0".hash(&mut hasher);
+    node.hash(&mut hasher);
     let hash = hasher.finish();
     std::env::temp_dir()
         .join("AllTogetherPlugin")
@@ -4791,11 +4782,12 @@ fn update_thumbnails(
     ctx: &egui::Context,
     graph: &GraphInfo,
     thumbnails: &mut HashMap<NodeId, ThumbnailEntry>,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, bool) {
     let ids: HashSet<NodeId> = graph.nodes.iter().map(|node| node.id).collect();
     thumbnails.retain(|id, _| ids.contains(id));
     let mut editor_error = None;
     let mut capture_error = None;
+    let mut captured = false;
 
     for node in &graph.nodes {
         if node.kind != NodeKind::Plugin {
@@ -4805,8 +4797,7 @@ fn update_thumbnails(
             continue;
         };
         let plugin_id = node.plugin_id.clone();
-        let cache_path = thumbnail_cache_path(&plugin_path, plugin_id.as_deref(), Some(node.id));
-        let shared_path = thumbnail_cache_path(&plugin_path, plugin_id.as_deref(), None);
+        let cache_path = thumbnail_cache_path(&plugin_path, plugin_id.as_deref(), node.id);
         let entry = thumbnails.entry(node.id).or_default();
         if entry.path.as_ref() != Some(&plugin_path) || entry.plugin_id != plugin_id {
             *entry = ThumbnailEntry {
@@ -4840,6 +4831,7 @@ fn update_thumbnails(
                     match editor.capture(&cache_path) {
                         Ok(()) => {
                             capture_error = None;
+                            captured = true;
                             entry.capture_done = true;
                             entry.source_mtime = None;
                             entry.mtime_checked = None;
@@ -4863,28 +4855,20 @@ fn update_thumbnails(
             .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(1));
         if check_mtime {
             entry.mtime_checked = Some(Instant::now());
-            // Prefer the node's own capture; fall back to the shared per-plugin preview until the
-            // node has been captured once.
-            let (source_path, mtime) =
-                match std::fs::metadata(&cache_path).and_then(|meta| meta.modified()) {
-                    Ok(mtime) => (Some(cache_path.clone()), Some(mtime)),
-                    Err(_) => match std::fs::metadata(&shared_path).and_then(|meta| meta.modified())
-                    {
-                        Ok(mtime) => (Some(shared_path.clone()), Some(mtime)),
-                        Err(_) => (None, None),
-                    },
-                };
-            if mtime != entry.source_mtime || source_path != entry.source_path {
+            let mtime = std::fs::metadata(&cache_path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            if mtime != entry.source_mtime {
                 entry.source_mtime = mtime;
-                entry.source_path = source_path.clone();
-                entry.texture = match (&source_path, mtime.is_some()) {
-                    (Some(path), true) => load_thumbnail_texture(ctx, path),
-                    _ => None,
+                entry.texture = if mtime.is_some() {
+                    load_thumbnail_texture(ctx, &cache_path)
+                } else {
+                    None
                 };
             }
         }
     }
-    (editor_error, capture_error)
+    (editor_error, capture_error, captured)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -15950,8 +15934,7 @@ fn show_context_menu(
         MenuAction::CaptureThumbnail(id) => {
             if let Some(node) = graph.nodes.iter().find(|node| node.id == id) {
                 if let (Some(editor), Some(plugin_path)) = (&node.editor, &node.plugin_path) {
-                    let cache_path =
-                        thumbnail_cache_path(plugin_path, node.plugin_id.as_deref(), Some(id));
+                    let cache_path = thumbnail_cache_path(plugin_path, node.plugin_id.as_deref(), id);
                     match editor.capture(&cache_path) {
                         Ok(()) => {
                             *capture_error = None;
@@ -16057,12 +16040,16 @@ fn draw_canvas_inner(
         return;
     };
 
-    let (thumb_error, capture_error) = update_thumbnails(ui.ctx(), graph, &mut state.thumbnails);
+    let (thumb_error, capture_error, captured) =
+        update_thumbnails(ui.ctx(), graph, &mut state.thumbnails);
     if let Some(error) = thumb_error {
         state.editor_error = Some(error);
     }
     if let Some(error) = capture_error {
         state.capture_error = Some(error);
+    } else if captured {
+        // An automatic capture retried after an earlier failure succeeded: drop the stale toast.
+        state.capture_error = None;
     }
 
     // Layouts in canvas space before input (hit tests use the pre-drag positions).
@@ -18487,8 +18474,7 @@ fn draw_macro_strip(
     {
         match capture_target {
             Some((node_id, editor, path, plugin_id)) => {
-                let cache_path =
-                    thumbnail_cache_path(&path, plugin_id.as_deref(), Some(node_id));
+                let cache_path = thumbnail_cache_path(&path, plugin_id.as_deref(), node_id);
                 match editor.capture(&cache_path) {
                     Ok(()) => {
                         state.capture_error = None;
@@ -34317,22 +34303,22 @@ mod tests {
     #[test]
     fn thumbnail_cache_path_separates_classes_sharing_a_shell_path() {
         let shell = Path::new(r"C:\Program Files\Common Files\VST3\WaveShell1-VST3 17.1_x64.vst3");
-        let magma = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), None);
-        let irlive = thumbnail_cache_path(shell, Some("43545356-4549-6953-726C-697665207374"), None);
-        let no_id = thumbnail_cache_path(shell, None, None);
+        let magma = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 8);
+        let irlive = thumbnail_cache_path(shell, Some("43545356-4549-6953-726C-697665207374"), 8);
+        let no_id = thumbnail_cache_path(shell, None, 8);
         assert_ne!(magma, irlive, "each shell plugin needs its own thumbnail cache");
         assert_ne!(magma, no_id);
         assert_eq!(
             magma,
-            thumbnail_cache_path(shell, Some("42545356-4654-6d53-6167-6d61206c696c"), None),
+            thumbnail_cache_path(shell, Some("42545356-4654-6d53-6167-6d61206c696c"), 8),
             "the class id part of the cache key is case-insensitive"
         );
         // Two nodes hosting the same plugin (different presets/instruments) must not overwrite
         // each other's capture.
-        let first = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), Some(8));
-        let second = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), Some(9));
+        let first = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 8);
+        let second = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 9);
+        assert_eq!(first, magma);
         assert_ne!(first, second);
-        assert_ne!(first, magma);
     }
 
     #[test]
