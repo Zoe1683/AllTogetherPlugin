@@ -424,6 +424,30 @@ fn query_has_editor(plugin: &mut PluginInstance<ClapHost>) -> bool {
     )
 }
 
+/// Builds the sorted `(parameter id, index)` table used for binary-search parameter lookups
+/// without allocating on the audio thread.
+fn build_param_lookup(params: &[ClapParamMeta]) -> Vec<(u32, u32)> {
+    let mut lookup: Vec<(u32, u32)> = params
+        .iter()
+        .enumerate()
+        .map(|(index, meta)| (meta.info.id, index as u32))
+        .collect();
+    lookup.sort_unstable_by_key(|(id, _)| *id);
+    lookup
+}
+
+/// Looks up parameter metadata by id using the precomputed sorted table.
+fn param_meta<'a>(
+    params: &'a [ClapParamMeta],
+    lookup: &[(u32, u32)],
+    id: u32,
+) -> Option<&'a ClapParamMeta> {
+    let slot = lookup
+        .binary_search_by_key(&id, |(candidate, _)| *candidate)
+        .ok()?;
+    params.get(lookup[slot].1 as usize)
+}
+
 /// A loaded CLAP plugin instance.
 ///
 /// The plugin's main-thread instance is owned by [`ClapMain`] (shared with the editor handle);
@@ -437,6 +461,9 @@ pub struct ClapInstance {
     midi_output_ports: Vec<MidiPortInfo>,
     midi_input_dialects: NoteDialects,
     params: Vec<ClapParamMeta>,
+    /// Sorted `(parameter id, index in `params`)` pairs for allocation-free binary-search
+    /// lookup in `process()`.
+    param_lookup: Vec<(u32, u32)>,
     main: Arc<ClapMain>,
     /// Set by the plugin through `clap_host_latency.changed()`; polled by the loader thread.
     latency_changed: Arc<AtomicBool>,
@@ -550,6 +577,7 @@ impl ClapInstance {
         let (midi_input_ports, midi_input_dialects) = query_midi_ports(&mut plugin, true)?;
         let (midi_output_ports, _) = query_midi_ports(&mut plugin, false)?;
         let params = query_parameters(&mut plugin)?;
+        let param_lookup = build_param_lookup(&params);
         let has_editor = query_has_editor(&mut plugin);
 
         let latency_changed = Arc::clone(&control.latency_changed);
@@ -582,6 +610,7 @@ impl ClapInstance {
             midi_output_ports,
             midi_input_dialects,
             params,
+            param_lookup,
             main,
             latency_changed,
             host_callback_flag,
@@ -606,7 +635,7 @@ impl ClapInstance {
     }
 
     fn meta(&self, id: u32) -> Option<&ClapParamMeta> {
-        self.params.iter().find(|meta| meta.info.id == id)
+        param_meta(&self.params, &self.param_lookup, id)
     }
 
     /// Runs `f` on the plugin's main-thread instance under the shared mutex.
@@ -1041,6 +1070,7 @@ impl PluginInstanceTrait for ClapInstance {
         self.input_buses = input_buses;
         self.output_buses = output_buses;
         self.params = params;
+        self.param_lookup = build_param_lookup(&self.params);
         self.midi_input_ports = midi_input_ports;
         self.midi_output_ports = midi_output_ports;
         self.midi_input_dialects = midi_input_dialects;
@@ -1197,6 +1227,7 @@ impl PluginInstanceTrait for ClapInstance {
             input_events,
             output_events,
             params,
+            param_lookup,
             pending_set,
             edit_callback,
             input_channel_counts,
@@ -1228,7 +1259,7 @@ impl PluginInstanceTrait for ClapInstance {
             if input_events.len() >= EVENT_CAPACITY as u32 {
                 break;
             }
-            let Some(meta) = params.iter().find(|meta| meta.info.id == id) else {
+            let Some(meta) = param_meta(params, param_lookup, id) else {
                 continue;
             };
             if let Some(clap_id) = ClapId::from_raw(id) {
@@ -1240,7 +1271,7 @@ impl PluginInstanceTrait for ClapInstance {
             if input_events.len() >= EVENT_CAPACITY as u32 {
                 break;
             }
-            let Some(meta) = params.iter().find(|meta| meta.info.id == change.id) else {
+            let Some(meta) = param_meta(params, param_lookup, change.id) else {
                 continue;
             };
             if !change.normalized.is_finite() {
@@ -1365,7 +1396,7 @@ impl PluginInstanceTrait for ClapInstance {
                     };
                     let id = param_id.get();
                     if let (Some(meta), Some(callback)) =
-                        (params.iter().find(|meta| meta.info.id == id), edit_callback.as_ref())
+                        (param_meta(params, param_lookup, id), edit_callback.as_ref())
                     {
                         let normalized = meta.normalize(param_value.value());
                         callback(id, normalized);

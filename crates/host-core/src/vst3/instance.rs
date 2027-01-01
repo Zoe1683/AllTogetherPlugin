@@ -29,6 +29,25 @@ use super::util::{tuid_to_bytes, wstr_to_string};
 /// 128, pitch bend 129, program change 130 and poly pressure 131).
 const VST3_MIDI_CONTROLLER_COUNT: usize = 132;
 
+/// Builds the sorted `(parameter id, index)` table used for binary-search parameter lookups
+/// without allocating on the audio thread.
+fn build_param_lookup(params: &[PluginParamInfo]) -> Vec<(ParamId, u32)> {
+    let mut lookup: Vec<(ParamId, u32)> = params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| (param.id, index as u32))
+        .collect();
+    lookup.sort_unstable_by_key(|(id, _)| *id);
+    lookup
+}
+
+/// Whether `id` exists in the precomputed sorted parameter table.
+fn param_known(lookup: &[(ParamId, u32)], id: ParamId) -> bool {
+    lookup
+        .binary_search_by_key(&id, |(candidate, _)| *candidate)
+        .is_ok()
+}
+
 /// A loaded VST3 plugin instance (component, controller, audio processor and the DLL itself).
 pub struct Vst3Instance {
     info: InstanceInfo,
@@ -79,6 +98,9 @@ pub struct Vst3Instance {
     /// (needed for separated component/controller plugins).
     pending_param_changes: Vec<ParamChange>,
     param_cache: Vec<PluginParamInfo>,
+    /// Sorted `(parameter id, index in `param_cache`)` pairs for allocation-free binary-search
+    /// lookups in `process()`.
+    param_lookup: Vec<(ParamId, u32)>,
     max_block_size: Option<usize>,
     sample_rate: f64,
     active: bool,
@@ -282,6 +304,7 @@ impl Vst3Instance {
             midi_controller_map: [[ParamId::MAX; VST3_MIDI_CONTROLLER_COUNT]; 16],
             pending_param_changes: Vec::with_capacity(HOST_PARAM_QUEUE_CAPACITY),
             param_cache: Vec::new(),
+            param_lookup: Vec::new(),
             max_block_size: None,
             sample_rate: 48_000.0,
             active: false,
@@ -412,6 +435,7 @@ impl Vst3Instance {
         self.midi_output_ports = query_midi_ports(&component, BusDirections_::kOutput as i32)?;
         self.midi_mapping = controller.cast::<IMidiMapping>();
         self.param_cache = query_parameters(&controller)?;
+        self.param_lookup = build_param_lookup(&self.param_cache);
 
         // Editor handle driven by the host UI thread (floating Win32 window + IPlugView).
         let library = self
@@ -450,9 +474,7 @@ impl Vst3Instance {
                             &mut param_id,
                         )
                     };
-                    if res == kResultOk
-                        && self.param_cache.iter().any(|param| param.id == param_id)
-                    {
+                    if res == kResultOk && param_known(&self.param_lookup, param_id) {
                         table[channel as usize][controller as usize] = param_id;
                     }
                 }
@@ -546,7 +568,7 @@ impl Vst3Instance {
     }
 
     fn parameter_exists(&self, id: ParamId) -> bool {
-        self.param_cache.iter().any(|param| param.id == id)
+        param_known(&self.param_lookup, id)
     }
 
     fn require_component(&self) -> Result<&ComPtr<IComponent>> {
@@ -1299,7 +1321,8 @@ impl PluginInstance for Vst3Instance {
         let Self {
             processor,
             scratch,
-            param_cache,
+            param_cache: _,
+            param_lookup,
             pending_param_changes,
             midi_controller_map,
             midi_output_ports,
@@ -1329,12 +1352,12 @@ impl PluginInstance for Vst3Instance {
             // Deliver parameter values set through `set_parameter()` before the first block
             // (including restored host parameters on separated component/controller plugins).
             for change in pending_param_changes.drain(..) {
-                if param_cache.iter().any(|param| param.id == change.id) {
+                if param_known(param_lookup, change.id) {
                     let _ = changes.push(change.id, change.normalized, 0, num_samples);
                 }
             }
             for change in param_changes {
-                if param_cache.iter().any(|param| param.id == change.id) {
+                if param_known(param_lookup, change.id) {
                     let _ = changes.push(
                         change.id,
                         change.normalized,
@@ -1355,7 +1378,7 @@ impl PluginInstance for Vst3Instance {
                 } else if let Some((id, value)) =
                     midi_event_to_mapping(event, midi_controller_map)
                 {
-                    if param_cache.iter().any(|param| param.id == id) {
+                    if param_known(param_lookup, id) {
                         if let Some(changes) = scratch.parameter_changes.as_ref() {
                             let _ = changes.push(
                                 id,
@@ -1562,6 +1585,7 @@ impl PluginInstance for Vst3Instance {
         if pending && !self.stopped {
             if let Ok(controller) = self.require_controller() {
                 if let Ok(params) = query_parameters(controller) {
+                    self.param_lookup = build_param_lookup(&params);
                     self.param_cache = params;
                 }
                 self.refresh_midi_mapping();
