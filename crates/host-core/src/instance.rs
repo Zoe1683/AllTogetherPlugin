@@ -237,6 +237,20 @@ pub trait PluginInstance: Send {
         false
     }
 
+    /// Lock-free flag set when the plugin reports that parameter values or titles changed
+    /// (VST3 `restartComponent(kParamValuesChanged | kParamTitlesChanged)`). The host refreshes
+    /// its cached parameter metadata/values while audio is paused, without recreating the
+    /// instance.
+    fn parameter_refresh_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    /// Clears the parameter refresh flag. Called on the loader thread while the audio thread is
+    /// parked.
+    fn take_parameter_refresh(&mut self) -> bool {
+        false
+    }
+
     /// Number of exposed parameters.
     fn parameter_count(&self) -> usize;
 

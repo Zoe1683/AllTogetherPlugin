@@ -1073,6 +1073,8 @@ struct HostedPluginCore {
     host_callback_flag: Option<Arc<AtomicBool>>,
     /// Lock-free flag set by the plugin when it requests a restart / parameter or port rescan.
     restart_request_flag: Option<Arc<AtomicBool>>,
+    /// Lock-free flag set when the plugin reports changed parameter values/titles.
+    parameter_refresh_flag: Option<Arc<AtomicBool>>,
     /// Thread-safe main-thread callback service (uses the CLAP main handle, never the audio
     /// instance) so callbacks do not require pausing audio processing.
     host_callback_service: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1113,12 +1115,14 @@ impl HostedPluginCore {
         let latency_change_flag = plugin.latency_change_flag();
         let host_callback_flag = plugin.host_callback_flag();
         let restart_request_flag = plugin.restart_request_flag();
+        let parameter_refresh_flag = plugin.parameter_refresh_flag();
         let host_callback_service = plugin.host_callback_service();
         Ok(Self {
             parameters,
             latency_change_flag,
             host_callback_flag,
             restart_request_flag,
+            parameter_refresh_flag,
             host_callback_service,
             inner: UnsafeCell::new(HostedPluginInner {
                 plugin,
@@ -1194,6 +1198,33 @@ impl HostedPluginCore {
         // SAFETY: the audio thread is parked or no graph using this core is installed.
         let inner = unsafe { &mut *self.inner.get() };
         inner.plugin.take_restart_request()
+    }
+
+    /// Whether the plugin reported changed parameter values/titles (lock-free flag read).
+    fn parameter_refresh_pending(&self) -> bool {
+        self.parameter_refresh_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Clears the parameter refresh request and lets the plugin refresh its cached metadata.
+    /// Loader thread only, while the audio thread is parked.
+    fn take_parameter_refresh(&self) -> bool {
+        // SAFETY: the audio thread is parked or no graph using this core is installed.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner.plugin.take_parameter_refresh()
+    }
+
+    /// Re-reads the current value of every parameter into the shared UI cache. Loader thread
+    /// only, while the audio thread is parked (same precondition as `capture_state`).
+    fn refresh_parameter_values(&self, param_infos: &[PluginParamInfo]) {
+        // SAFETY: the audio thread is parked or no graph using this core is installed.
+        let inner = unsafe { &*self.inner.get() };
+        for param in param_infos {
+            if let Ok(value) = inner.plugin.parameter_value(param.id) {
+                self.parameters.record_value(param.id, value as f32);
+            }
+        }
     }
 
     /// Services the plugin main-thread callback without touching the audio instance.
@@ -5839,7 +5870,11 @@ impl Loader {
             .live_plugins
             .values()
             .any(|live| live.core.latency_change_pending());
-        if !restart_requested && !latency_pending {
+        let refresh_pending = self
+            .live_plugins
+            .values()
+            .any(|live| live.core.parameter_refresh_pending());
+        if !restart_requested && !latency_pending && !refresh_pending {
             return;
         }
         let outcome = self
@@ -5847,9 +5882,14 @@ impl Loader {
             .with_audio_paused(Duration::from_millis(120), || {
                 let mut changed = false;
                 let mut restart = false;
+                let mut refresh = false;
                 for live in self.live_plugins.values() {
                     if live.core.restart_request_pending() && live.core.take_restart_request() {
                         restart = true;
+                    }
+                    if live.core.parameter_refresh_pending() && live.core.take_parameter_refresh() {
+                        live.core.refresh_parameter_values(&live.param_infos);
+                        refresh = true;
                     }
                     if !live.core.take_latency_changed() {
                         continue;
@@ -5860,10 +5900,10 @@ impl Loader {
                         changed = true;
                     }
                 }
-                (changed, restart)
+                (changed, restart, refresh)
             });
         // Audio thread did not acknowledge in time: the flags stay set and we retry next tick.
-        let Some((changed, restart)) = outcome else {
+        let Some((changed, restart, refresh)) = outcome else {
             return;
         };
         if restart {
@@ -5874,7 +5914,7 @@ impl Loader {
             if let Err(message) = self.rebuild(false, false) {
                 self.report_error(message);
             }
-        } else if changed {
+        } else if changed || refresh {
             if let Err(message) = self.rebuild(false, true) {
                 self.report_error(message);
             }

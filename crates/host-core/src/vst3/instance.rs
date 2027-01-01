@@ -3,8 +3,8 @@
 use std::mem::zeroed;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicIsize};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use vst3::{ComPtr, ComWrapper, Steinberg::Vst::*, Steinberg::*};
 
@@ -46,6 +46,13 @@ pub struct Vst3Instance {
     component_handler: Option<ComPtr<IComponentHandler>>,
     component_handler_state: Option<Arc<ComponentHandlerState>>,
     latency_change_flag: Option<Arc<AtomicBool>>,
+    /// Set when the plugin requests a structural restart through `restartComponent`.
+    restart_flag: Option<Arc<AtomicBool>>,
+    /// Set when the plugin reports parameter values/titles changed through `restartComponent`.
+    parameter_refresh_flag: Option<Arc<AtomicBool>>,
+    /// Cached result of probing `IEditController::createView` (a view is created and released at
+    /// most once per instance instead of on every `has_editor()` call).
+    has_editor_probe: OnceLock<bool>,
     plug_frame: Option<ComPtr<IPlugFrame>>,
     editor: Option<Arc<Vst3Editor>>,
     connections: Option<(ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>)>,
@@ -257,6 +264,9 @@ impl Vst3Instance {
             component_handler: None,
             component_handler_state: None,
             latency_change_flag: None,
+            restart_flag: None,
+            parameter_refresh_flag: None,
+            has_editor_probe: OnceLock::new(),
             plug_frame: None,
             editor: None,
             connections: None,
@@ -380,6 +390,8 @@ impl Vst3Instance {
         let _ = unsafe { controller.setComponentHandler(handler.as_ptr()) };
         self.component_handler = Some(handler);
         self.latency_change_flag = Some(handler_state.latency_change_flag());
+        self.restart_flag = Some(handler_state.restart_request_flag());
+        self.parameter_refresh_flag = Some(handler_state.parameter_refresh_flag());
         self.component_handler_state = Some(handler_state);
 
         // The host frame resizes the floating editor window; the raw HWND is shared with the
@@ -524,6 +536,8 @@ impl Vst3Instance {
         self.component_handler = None;
         self.component_handler_state = None;
         self.latency_change_flag = None;
+        self.restart_flag = None;
+        self.parameter_refresh_flag = None;
         self.host_context = None;
         self.plug_frame = None;
         self.factory = None;
@@ -1526,6 +1540,36 @@ impl PluginInstance for Vst3Instance {
         self.latency_change_flag.clone()
     }
 
+    fn restart_request_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.restart_flag.clone()
+    }
+
+    fn take_restart_request(&mut self) -> bool {
+        self.restart_flag
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+    }
+
+    fn parameter_refresh_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.parameter_refresh_flag.clone()
+    }
+
+    fn take_parameter_refresh(&mut self) -> bool {
+        let pending = self
+            .parameter_refresh_flag
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
+        if pending && !self.stopped {
+            if let Ok(controller) = self.require_controller() {
+                if let Ok(params) = query_parameters(controller) {
+                    self.param_cache = params;
+                }
+                self.refresh_midi_mapping();
+            }
+        }
+        pending
+    }
+
     fn parameter_count(&self) -> usize {
         self.param_cache.len()
     }
@@ -1698,24 +1742,26 @@ impl PluginInstance for Vst3Instance {
     fn has_editor(&self) -> bool {
         #[cfg(windows)]
         {
-            let Ok(controller) = self.require_controller() else {
-                return false;
-            };
-            // VST3 only defines the "editor" view type (`ViewType::kEditor`); passing nullptr is
-            // not portable and makes most plug-ins (including standard SDK EditController)
-            // return null.
-            // SAFETY: controller is a valid COM pointer; kEditor is a static NUL-terminated
-            // string; createView returns a new owned IPlugView reference or null.
-            let view = unsafe { controller.createView(ViewType::kEditor) };
-            if view.is_null() {
-                return false;
-            }
-            // SAFETY: the returned pointer is an owned IPlugView reference; wrapping it in a
-            // ComPtr<FUnknown> releases it immediately (IPlugView derives from FUnknown).
-            if let Some(view) = unsafe { ComPtr::<FUnknown>::from_raw(view as *mut FUnknown) } {
-                drop(view);
-            }
-            true
+            *self.has_editor_probe.get_or_init(|| {
+                let Ok(controller) = self.require_controller() else {
+                    return false;
+                };
+                // VST3 only defines the "editor" view type (`ViewType::kEditor`); passing nullptr
+                // is not portable and makes most plug-ins (including standard SDK EditController)
+                // return null.
+                // SAFETY: controller is a valid COM pointer; kEditor is a static NUL-terminated
+                // string; createView returns a new owned IPlugView reference or null.
+                let view = unsafe { controller.createView(ViewType::kEditor) };
+                if view.is_null() {
+                    return false;
+                }
+                // SAFETY: the returned pointer is an owned IPlugView reference; wrapping it in a
+                // ComPtr<FUnknown> releases it immediately (IPlugView derives from FUnknown).
+                if let Some(view) = unsafe { ComPtr::<FUnknown>::from_raw(view as *mut FUnknown) } {
+                    drop(view);
+                }
+                true
+            })
         }
         #[cfg(not(windows))]
         {

@@ -48,12 +48,29 @@ pub(crate) struct ComponentHandlerState {
     /// Set when the plugin calls `restartComponent(kLatencyChanged)`; polled lock-free by the
     /// loader thread (never touched on the audio thread).
     latency_changed: Arc<AtomicBool>,
+    /// Set when `restartComponent` reports a structural change (I/O, routing, parameter
+    /// mapping, ...) that requires the host to re-query/recreate the plugin.
+    restart_requested: Arc<AtomicBool>,
+    /// Set when `restartComponent` reports parameter values or titles changed; the host
+    /// refreshes its cached metadata/values without recreating the instance.
+    parameter_refresh: Arc<AtomicBool>,
 }
 
 impl ComponentHandlerState {
     /// Shared flag signalling a latency change reported through `IComponentHandler`.
     pub(crate) fn latency_change_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.latency_changed)
+    }
+
+    /// Shared flag signalling a structural restart request reported through `IComponentHandler`.
+    pub(crate) fn restart_request_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.restart_requested)
+    }
+
+    /// Shared flag signalling changed parameter values/titles reported through
+    /// `IComponentHandler`.
+    pub(crate) fn parameter_refresh_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.parameter_refresh)
     }
 
     pub(crate) fn set_callback(&self, callback: Option<ParameterEditCallback>) {
@@ -97,6 +114,8 @@ impl ComponentHandler {
         let state = Arc::new(ComponentHandlerState {
             callback: RwLock::new(None),
             latency_changed: Arc::new(AtomicBool::new(false)),
+            restart_requested: Arc::new(AtomicBool::new(false)),
+            parameter_refresh: Arc::new(AtomicBool::new(false)),
         });
         (
             Self {
@@ -128,6 +147,27 @@ impl IComponentHandlerTrait for ComponentHandler {
     unsafe fn restartComponent(&self, flags: int32) -> tresult {
         if flags & RestartFlags_::kLatencyChanged != 0 {
             self.state.latency_changed.store(true, Ordering::Release);
+        }
+        // Structural changes require the host to rebuild/recreate the instance so bus layouts,
+        // routing and parameter mappings are queried again.
+        const STRUCTURAL_FLAGS: int32 = RestartFlags_::kReloadComponent
+            | RestartFlags_::kIoChanged
+            | RestartFlags_::kRoutingInfoChanged
+            | RestartFlags_::kParamIDMappingChanged
+            | RestartFlags_::kMidiCCAssignmentChanged
+            | RestartFlags_::kKeyswitchChanged
+            | RestartFlags_::kNoteExpressionChanged
+            | RestartFlags_::kPrefetchableSupportChanged
+            | RestartFlags_::kIoTitlesChanged;
+        if flags & STRUCTURAL_FLAGS != 0 {
+            self.state.restart_requested.store(true, Ordering::Release);
+        }
+        // Parameter values/titles changes only require refreshing cached metadata/values, not a
+        // full instance recreation (many plugins emit this on every preset load).
+        const PARAMETER_FLAGS: int32 =
+            RestartFlags_::kParamValuesChanged | RestartFlags_::kParamTitlesChanged;
+        if flags & PARAMETER_FLAGS != 0 {
+            self.state.parameter_refresh.store(true, Ordering::Release);
         }
         kResultOk
     }
@@ -851,9 +891,11 @@ mod tests {
     }
 
     #[test]
-    fn restart_component_latency_flag_only_set_by_latency_change() {
+    fn restart_component_flags_are_classified() {
         let (handler, state) = ComponentHandler::new();
-        let flag = state.latency_change_flag();
+        let latency = state.latency_change_flag();
+        let restart = state.restart_request_flag();
+        let refresh = state.parameter_refresh_flag();
         let wrapper = ComWrapper::new(handler);
         let ptr = wrapper
             .to_com_ptr::<IComponentHandler>()
@@ -861,11 +903,22 @@ mod tests {
         // SAFETY: ptr is a valid IComponentHandler for the duration of the test.
         unsafe {
             assert_eq!(ptr.restartComponent(RestartFlags_::kParamValuesChanged), kResultOk);
-            assert!(!flag.load(Ordering::Acquire));
+            assert!(!latency.load(Ordering::Acquire));
+            assert!(!restart.load(Ordering::Acquire));
+            assert!(refresh.load(Ordering::Acquire));
+            assert!(refresh.swap(false, Ordering::AcqRel));
+
+            assert_eq!(ptr.restartComponent(RestartFlags_::kIoChanged), kResultOk);
+            assert!(restart.load(Ordering::Acquire));
+            assert!(!latency.load(Ordering::Acquire));
+            assert!(!refresh.load(Ordering::Acquire));
+            assert!(restart.swap(false, Ordering::AcqRel));
+
             assert_eq!(ptr.restartComponent(RestartFlags_::kLatencyChanged), kResultOk);
-            assert!(flag.load(Ordering::Acquire));
-            assert!(flag.swap(false, Ordering::AcqRel));
-            assert!(!flag.load(Ordering::Acquire));
+            assert!(latency.load(Ordering::Acquire));
+            assert!(!restart.load(Ordering::Acquire));
+            assert!(latency.swap(false, Ordering::AcqRel));
+            assert!(!latency.load(Ordering::Acquire));
         }
     }
 
