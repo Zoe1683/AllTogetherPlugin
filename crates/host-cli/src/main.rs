@@ -1,6 +1,7 @@
 //! Console test binary for `host-core`: loads a VST3 plugin, lists its classes, then processes a
 //! generated sine wave and prints input/output levels.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -76,16 +77,33 @@ enum ParsedArgs {
 
 fn parse_args_from<I>(args: I) -> Result<ParsedArgs, String>
 where
-    I: IntoIterator<Item = String>,
+    I: IntoIterator,
+    I::Item: Into<OsString>,
 {
-    let mut iter = args.into_iter();
+    let mut iter = args.into_iter().map(Into::into);
     let mut path: Option<PathBuf> = None;
     let mut opts = Options::defaults(PathBuf::new());
 
-    while let Some(arg) = iter.next() {
+    while let Some(arg_os) = iter.next() {
+        // Non-Unicode arguments are accepted as the positional plugin path (paths are OS
+        // strings), but rejected as option values instead of panicking like `env::args()`.
+        let Some(arg) = arg_os.to_str().map(str::to_owned) else {
+            if path.is_some() {
+                return Err(format!(
+                    "chemin en trop : '{}'",
+                    arg_os.to_string_lossy()
+                ));
+            }
+            path = Some(PathBuf::from(arg_os));
+            continue;
+        };
         let mut next_value = |name: &str| -> Result<String, String> {
-            iter.next()
-                .ok_or_else(|| format!("option {name} attend une valeur"))
+            let value = iter
+                .next()
+                .ok_or_else(|| format!("option {name} attend une valeur"))?;
+            value
+                .into_string()
+                .map_err(|_| format!("valeur non Unicode invalide pour {name}"))
         };
         match arg.as_str() {
             "-h" | "--help" => return Ok(ParsedArgs::Help),
@@ -681,7 +699,7 @@ struct ParamIdInfo {
 }
 
 fn main() -> ExitCode {
-    let parsed = match parse_args_from(std::env::args().skip(1)) {
+    let parsed = match parse_args_from(std::env::args_os().skip(1)) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("Erreur : {message}");
@@ -766,6 +784,28 @@ mod tests {
         let err = parse_args_from(vec!["gain.vst3".to_string(), "--bogus".to_string()])
             .expect_err("unknown option must fail");
         assert!(err.contains("inconnue"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_unicode_arguments_do_not_panic() {
+        use std::os::windows::ffi::OsStringExt;
+        let bad = OsString::from_wide(&[0x0078, 0xD800]);
+        // Non-Unicode positional path is preserved exactly.
+        let ParsedArgs::Run(opts) =
+            parse_args_from(vec![bad.clone()]).expect("non-Unicode path should parse")
+        else {
+            panic!("expected run options");
+        };
+        assert_eq!(opts.path, PathBuf::from(&bad));
+        // Non-Unicode option value produces a clean error instead of panicking.
+        let err = parse_args_from(vec![
+            OsString::from("--param"),
+            bad,
+            OsString::from("gain.vst3"),
+        ])
+        .expect_err("non-Unicode option value must fail");
+        assert!(err.contains("non Unicode"), "{err}");
     }
 
     #[test]

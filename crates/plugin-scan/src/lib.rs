@@ -266,18 +266,45 @@ fn appdata_root() -> PathBuf {
     }
 }
 
-fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
+/// Copies files and directories from `source` into `destination` without ever overwriting an
+/// existing destination file (so newer settings in an already-created current folder win).
+fn copy_missing_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::create_dir_all(destination)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let target = destination.join(entry.file_name());
         if file_type.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
-        } else if file_type.is_file() {
+            if target.exists() && !target.is_dir() {
+                continue;
+            }
+            copy_missing_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() && !target.exists() {
             fs::copy(entry.path(), &target)?;
         }
     }
+    Ok(())
+}
+
+/// Migrates a legacy `<root>/TogetherPlugin` folder into `<root>/AllTogetherPlugin`, merging
+/// missing files even when the destination folder already exists (for example created by the
+/// standalone settings before the first plugin-scan call). Never overwrites existing files and
+/// writes a marker only after a complete copy so a partial failure retries on the next launch.
+fn migrate_legacy_appdata(root: &Path) -> std::io::Result<()> {
+    let current = root.join("AllTogetherPlugin");
+    let legacy = root.join("TogetherPlugin");
+    if !legacy.is_dir() {
+        return Ok(());
+    }
+    if !current.exists() && fs::rename(&legacy, &current).is_ok() {
+        return Ok(());
+    }
+    let marker = current.join(".legacy-migrated");
+    if marker.exists() {
+        return Ok(());
+    }
+    copy_missing_recursive(&legacy, &current)?;
+    fs::write(marker, b"1")?;
     Ok(())
 }
 
@@ -290,15 +317,9 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> 
 pub fn appdata_dir() -> PathBuf {
     let root = appdata_root();
     let current = root.join("AllTogetherPlugin");
-    let legacy = root.join("TogetherPlugin");
     static MIGRATION: OnceLock<()> = OnceLock::new();
     MIGRATION.get_or_init(|| {
-        if !current.exists()
-            && legacy.is_dir()
-            && fs::rename(&legacy, &current).is_err()
-        {
-            let _ = copy_dir_recursive(&legacy, &current);
-        }
+        let _ = migrate_legacy_appdata(&root);
     });
     current
 }
@@ -970,6 +991,51 @@ mod tests {
         assert!(warning.is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn legacy_appdata_is_merged_without_overwriting_existing_files() {
+        let root = std::env::temp_dir().join(format!(
+            "AllTogetherPluginTests-legacy-migration-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let legacy = root.join("TogetherPlugin");
+        let current = root.join("AllTogetherPlugin");
+        fs::create_dir_all(legacy.join("presets")).unwrap();
+        fs::write(legacy.join("presets/old.json"), b"old").unwrap();
+        fs::write(legacy.join("shared.json"), b"legacy").unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join("shared.json"), b"current").unwrap();
+
+        migrate_legacy_appdata(&root).expect("migrate");
+        assert_eq!(fs::read(current.join("presets/old.json")).unwrap(), b"old");
+        assert_eq!(
+            fs::read(current.join("shared.json")).unwrap(),
+            b"current",
+            "existing current files must never be overwritten"
+        );
+        // Idempotent: running again after the marker does not restore deleted files.
+        fs::remove_file(current.join("presets/old.json")).unwrap();
+        migrate_legacy_appdata(&root).expect("migrate again");
+        assert!(!current.join("presets/old.json").exists());
+
+        // Legacy only: renamed (or copied) into the current folder.
+        let root2 = std::env::temp_dir().join(format!(
+            "AllTogetherPluginTests-legacy-rename-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root2);
+        fs::create_dir_all(root2.join("TogetherPlugin/presets")).unwrap();
+        fs::write(root2.join("TogetherPlugin/presets/a.json"), b"a").unwrap();
+        migrate_legacy_appdata(&root2).expect("migrate legacy only");
+        assert_eq!(
+            fs::read(root2.join("AllTogetherPlugin/presets/a.json")).unwrap(),
+            b"a"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
     }
 
     #[test]

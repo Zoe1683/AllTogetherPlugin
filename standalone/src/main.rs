@@ -16,7 +16,11 @@ use together_plugin::AllTogetherPluginStandalone;
 
 fn main() {
     install_window_icon();
-    let args: Vec<String> = std::env::args().collect();
+    // `args_os` never panics on non-Unicode arguments; nih-plug's standalone parser expects
+    // UTF-8 strings, so invalid sequences are lossily converted for option parsing.
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     if !nih_export_standalone_with_args::<AllTogetherPluginStandalone, _>(args) {
         std::process::exit(1);
     }

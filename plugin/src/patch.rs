@@ -419,8 +419,8 @@ impl PersistedPatch {
     pub fn snapshot_checked(&self, timeout: Duration) -> Result<SavedPatch, String> {
         if !self.refresh_live_states(timeout) {
             return Err(tr(
-                "Hosted plugin states could not be captured in time; preset not saved.",
-                "L'état des plugins hébergés n'a pas pu être capturé à temps ; preset non enregistré.",
+                "Hosted plugin states could not be captured; preset not saved.",
+                "L'état des plugins hébergés n'a pas pu être capturé ; preset non enregistré.",
             )
             .to_string());
         }
@@ -429,8 +429,10 @@ impl PersistedPatch {
         Ok(patch)
     }
 
-    /// Copy of the currently stored patch with the live host-parameter state. Used by the
-    /// DAW save path: bounded wait so the host thread never freezes for seconds.
+    /// Copy of the currently stored patch with the live host-parameter state (tests only; the
+    /// DAW save path goes through `PersistentField::map`/`snapshot_ref`, autosave through
+    /// `snapshot_checked`).
+    #[cfg(test)]
     pub fn snapshot(&self) -> SavedPatch {
         let _ = self.refresh_live_states(Duration::from_millis(500));
         let mut patch = lock_patch(&self.inner.patch).clone();
@@ -481,7 +483,11 @@ impl PersistedPatch {
     where
         F: Fn(&SavedPatch) -> R,
     {
-        let _ = self.refresh_live_states(Duration::from_millis(500));
+        if !self.refresh_live_states(Duration::from_millis(500)) {
+            nih_plug::log::warn!(
+                "Hosted plugin states could not be captured before saving; using previous blobs"
+            );
+        }
         let mut patch = lock_patch(&self.inner.patch).clone();
         self.fill_host_state(&mut patch);
         f(&patch)

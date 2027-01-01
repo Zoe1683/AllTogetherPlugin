@@ -16,8 +16,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+
+/// Workspace target directory resolved once through `cargo metadata` (honours `.cargo/config.toml`
+/// `build.target-dir` and the user's cargo config, not only `CARGO_TARGET_DIR`).
+static RESOLVED_TARGET_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 const PLUGIN_PACKAGE: &str = "together-plugin";
 const STANDALONE_PACKAGE: &str = "together-standalone";
@@ -39,7 +44,26 @@ fn main() -> Result<()> {
     if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         std::env::set_current_dir(root).context("Could not enter the workspace root directory")?;
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Ok(metadata) = cargo_metadata::MetadataCommand::new()
+        .manifest_path(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .context("xtask has no parent workspace directory")?
+                .join("Cargo.toml"),
+        )
+        .no_deps()
+        .exec()
+    {
+        let _ = RESOLVED_TARGET_DIR.set(metadata.target_directory.into_std_path_buf());
+    }
+    // Convert OsString arguments explicitly: `std::env::args()` panics on non-Unicode input.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| anyhow!("non-Unicode command-line argument is not supported"))
+        })
+        .collect::<Result<_>>()?;
     let bundles_plugin = bundles_plugin(&args, PLUGIN_PACKAGE);
     // Build the FX variant first. The standard build below then leaves the standard DLL in
     // `target/<profile>/together_plugin.dll`, while the FX DLL lives in its own bundle.
@@ -96,7 +120,7 @@ fn copy_wavetable_assets() -> Result<()> {
     let destinations = vec![
         bundled_dir.join("assets").join("wavetables"),
         bundled_dir
-            .join("AllTogetherPlugin.vst3")
+            .join(format!("{}.vst3", bundle_name(PLUGIN_PACKAGE)))
             .join("Contents")
             .join(vst3_arch_dir())
             .join("assets")
@@ -199,7 +223,10 @@ fn copy_branding_assets() -> Result<()> {
 
 /// Detects `bundle <package>` / `bundle -p <package>` invocations for the host plugin.
 fn bundles_plugin(args: &[String], package: &str) -> bool {
-    if args.first().map(String::as_str) != Some("bundle") {
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("bundle") | Some("bundle-universal")
+    ) {
         return false;
     }
     let mut iter = args.iter().skip(1);
@@ -254,9 +281,24 @@ struct BuildOptions {
     target: Option<String>,
 }
 
-fn build_options(args: &[String]) -> BuildOptions {
+fn profile_dir_for(name: &str) -> Result<String> {
+    match name {
+        "release" => Ok("release".to_string()),
+        // Built-in Cargo profiles that are not named after their output directory are not
+        // understood by the upstream nih-plug bundler lookup either: reject them clearly.
+        "dev" | "debug" | "test" | "bench" => bail!(
+            "profile '{name}' is not supported by the bundler; use --release or a custom --profile <name>"
+        ),
+        "" => bail!("--profile requires a non-empty profile name"),
+        other => Ok(other.to_string()),
+    }
+}
+
+fn build_options(args: &[String]) -> Result<BuildOptions> {
     let mut cargo_flags = Vec::new();
     let mut profile_dir = "debug".to_string();
+    let mut explicit_profile: Option<String> = None;
+    let mut release = false;
     let mut target: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
@@ -264,27 +306,30 @@ fn build_options(args: &[String]) -> BuildOptions {
         match arg {
             "--release" => {
                 cargo_flags.push(arg.to_string());
+                release = true;
                 profile_dir = "release".to_string();
             }
             "--profile" => {
-                if let Some(value) = args.get(index + 1) {
-                    cargo_flags.push(arg.to_string());
-                    cargo_flags.push(value.clone());
-                    profile_dir = value.clone();
-                    index += 1;
-                }
+                let value = args
+                    .get(index + 1)
+                    .context("--profile requires a profile name")?;
+                cargo_flags.push(arg.to_string());
+                cargo_flags.push(value.clone());
+                explicit_profile = Some(value.clone());
+                index += 1;
             }
             "--target" => {
-                if let Some(value) = args.get(index + 1) {
-                    cargo_flags.push(arg.to_string());
-                    cargo_flags.push(value.clone());
-                    target = Some(value.clone());
-                    index += 1;
-                }
+                let value = args
+                    .get(index + 1)
+                    .context("--target requires a target triple")?;
+                cargo_flags.push(arg.to_string());
+                cargo_flags.push(value.clone());
+                target = Some(value.clone());
+                index += 1;
             }
             value if value.starts_with("--profile=") => {
                 cargo_flags.push(value.to_string());
-                profile_dir = value["--profile=".len()..].to_string();
+                explicit_profile = Some(value["--profile=".len()..].to_string());
             }
             value if value.starts_with("--target=") => {
                 cargo_flags.push(value.to_string());
@@ -294,14 +339,29 @@ fn build_options(args: &[String]) -> BuildOptions {
         }
         index += 1;
     }
-    BuildOptions {
+    if release && explicit_profile.is_some() {
+        bail!("--release and --profile cannot be used together");
+    }
+    if let Some(profile) = explicit_profile {
+        profile_dir = profile_dir_for(&profile)?;
+    }
+    if let Some(triple) = target.as_deref() {
+        // The FX/standalone/scanner copy steps use fixed x86_64 bundle layouts.
+        if !(triple.starts_with("x86_64-pc-windows") || triple.starts_with("x86_64-unknown-linux")) {
+            bail!("unsupported cross-compilation target '{triple}' (x86_64 Windows/Linux only)");
+        }
+    }
+    Ok(BuildOptions {
         cargo_flags,
         profile_dir,
         target,
-    }
+    })
 }
 
 fn cargo_target_dir(workspace_root: &Path) -> PathBuf {
+    if let Some(dir) = RESOLVED_TARGET_DIR.get() {
+        return dir.clone();
+    }
     match std::env::var_os("CARGO_TARGET_DIR") {
         Some(dir) => {
             let path = PathBuf::from(dir);
@@ -389,7 +449,7 @@ fn fx_clap_path(workspace_root: &Path) -> PathBuf {
 /// `AllTogetherPluginFX.vst3` bundle and `AllTogetherPluginFX.clap` file (single FX class, distinct
 /// name, VST3 class ID and CLAP ID).
 fn build_and_copy_fx_bundle(args: &[String]) -> Result<()> {
-    let options = build_options(args);
+    let options = build_options(args)?;
     let workspace_root = std::env::current_dir().context("Could not read current directory")?;
 
     let mut cargo = Command::new("cargo");
@@ -464,7 +524,7 @@ fn standalone_exe_file_name() -> String {
 
 /// Builds the `together-standalone` binary and copies it to `target/bundled/AllTogetherPlugin.exe`.
 fn build_and_copy_standalone(args: &[String]) -> Result<()> {
-    let options = build_options(args);
+    let options = build_options(args)?;
     let workspace_root = std::env::current_dir().context("Could not read current directory")?;
 
     let mut cargo = Command::new("cargo");
@@ -508,7 +568,7 @@ fn build_and_copy_standalone(args: &[String]) -> Result<()> {
 }
 
 fn build_and_copy_scanner(args: &[String]) -> Result<()> {
-    let options = build_options(args);
+    let options = build_options(args)?;
     let mut cargo = Command::new("cargo");
     cargo.args(["build", "-p", SCANNER_PACKAGE, "--bin", "together-plugin-scan"]);
     cargo.args(&options.cargo_flags);
@@ -538,8 +598,8 @@ fn build_and_copy_scanner(args: &[String]) -> Result<()> {
         .join(vst3_arch_dir());
     let fx_bundle_dir = fx_bundle_library_path(&workspace_root)
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+        .context("FX bundle path has no parent directory")?
+        .to_path_buf();
     // The bundled directory also holds the `.clap` files and the standalone executable, which all
     // look for the scanner next to themselves when installed from this folder.
     let bundled_dir = cargo_target_dir(&workspace_root).join("bundled");
@@ -575,3 +635,54 @@ fn display_relative(path: &Path, root: &Path) -> String {
         .display()
         .to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundles_plugin_recognizes_bundle_forms() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(bundles_plugin(&args(&["bundle", "together-plugin"]), PLUGIN_PACKAGE));
+        assert!(bundles_plugin(
+            &args(&["bundle", "-p", "together-plugin", "--release"]),
+            PLUGIN_PACKAGE
+        ));
+        assert!(bundles_plugin(
+            &args(&["bundle-universal", "together-plugin"]),
+            PLUGIN_PACKAGE
+        ));
+        assert!(!bundles_plugin(&args(&["bundle", "other"]), PLUGIN_PACKAGE));
+        assert!(!bundles_plugin(
+            &args(&["bundle", "--profile", "together-plugin"]),
+            PLUGIN_PACKAGE
+        ));
+        assert!(!bundles_plugin(&args(&["build", "together-plugin"]), PLUGIN_PACKAGE));
+    }
+
+    #[test]
+    fn build_options_validates_profiles_and_targets() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let default = build_options(&args(&[])).expect("default options");
+        assert_eq!(default.profile_dir, "debug");
+        assert!(default.target.is_none());
+        let release = build_options(&args(&["--release"])).expect("release options");
+        assert_eq!(release.profile_dir, "release");
+        let custom =
+            build_options(&args(&["--profile", "profiling"])).expect("custom profile");
+        assert_eq!(custom.profile_dir, "profiling");
+        let custom_eq =
+            build_options(&args(&["--profile=profiling"])).expect("custom profile =");
+        assert_eq!(custom_eq.profile_dir, "profiling");
+        assert!(build_options(&args(&["--profile", "dev"])).is_err());
+        assert!(build_options(&args(&["--profile", "test"])).is_err());
+        assert!(build_options(&args(&["--profile"])).is_err());
+        assert!(build_options(&args(&["--target"])).is_err());
+        assert!(build_options(&args(&["--release", "--profile", "profiling"])).is_err());
+        let target = build_options(&args(&["--target", "x86_64-pc-windows-msvc"]))
+            .expect("supported target");
+        assert_eq!(target.target.as_deref(), Some("x86_64-pc-windows-msvc"));
+        assert!(build_options(&args(&["--target", "aarch64-apple-darwin"])).is_err());
+    }
+}
+

@@ -1954,7 +1954,7 @@ pub enum LoaderCommand {
     /// Captures the live state of every hosted plugin into the persisted patch (used before a
     /// DAW save or preset export). The reply is sent once the patch is updated.
     CaptureStates {
-        reply: Sender<()>,
+        reply: Sender<bool>,
     },
     Shutdown,
 }
@@ -2276,7 +2276,7 @@ impl SlotShared {
     pub fn request_capture_states(&self, timeout: Duration) -> bool {
         let (tx, rx) = mpsc::channel();
         self.send(LoaderCommand::CaptureStates { reply: tx });
-        rx.recv_timeout(timeout).is_ok()
+        matches!(rx.recv_timeout(timeout), Ok(true))
     }
 
     /// Loader thread only: requests a short pause of hosted plugin processing so `getState` can
@@ -4322,7 +4322,7 @@ impl Loader {
                 // process the live cores anymore, so capture their latest state before stopping
                 // them (restoring the project or reactivating then keeps the presets).
                 if !self.live_plugins.is_empty() {
-                    let updates = self.collect_live_states();
+                    let (updates, _) = self.collect_live_states();
                     self.apply_captured_states(updates);
                     self.live_plugins.clear();
                     self.persist_plan();
@@ -5464,8 +5464,8 @@ impl Loader {
                 compiled.stop();
             }
             LoaderCommand::CaptureStates { reply } => {
-                self.capture_live_states();
-                let _ = reply.send(());
+                let ok = self.capture_live_states();
+                let _ = reply.send(ok);
             }
             LoaderCommand::Shutdown => {}
         }
@@ -5473,16 +5473,20 @@ impl Loader {
 
     /// Serializes the current state of every live hosted plugin (must only be called while the
     /// audio thread is paused or no compiled graph references the live cores).
-    fn collect_live_states(&self) -> Vec<(NodeId, Vec<u8>)> {
+    fn collect_live_states(&self) -> (Vec<(NodeId, Vec<u8>)>, bool) {
         let mut updates = Vec::with_capacity(self.live_plugins.len());
+        let mut all_captured = true;
         for (node_id, live) in &self.live_plugins {
-            if let Ok(bytes) = live.core.capture_state() {
-                if !bytes.is_empty() {
-                    updates.push((*node_id, bytes));
+            match live.core.capture_state() {
+                Ok(bytes) => {
+                    if !bytes.is_empty() {
+                        updates.push((*node_id, bytes));
+                    }
                 }
+                Err(_) => all_captured = false,
             }
         }
-        updates
+        (updates, all_captured)
     }
 
     fn apply_captured_states(&mut self, updates: Vec<(NodeId, Vec<u8>)>) {
@@ -5496,26 +5500,36 @@ impl Loader {
     }
 
     /// Refreshes the state blobs stored in the persisted patch from the live plugin instances.
-    fn capture_live_states(&mut self) {
+    /// Returns `false` when the audio thread could not be paused or a plugin failed to serialize
+    /// its state (the previous blobs are kept in that case).
+    fn capture_live_states(&mut self) -> bool {
+        let mut success = true;
         if self.host_active && !self.live_plugins.is_empty() {
             let captured = self
                 .shared
                 .with_audio_paused(Duration::from_millis(120), || self.collect_live_states());
             match captured {
-                Some(updates) => self.apply_captured_states(updates),
+                Some((updates, all_captured)) => {
+                    self.apply_captured_states(updates);
+                    success = all_captured;
+                }
                 // The audio thread never parked inside the timeout: the hosted plugin states
                 // could not be read safely. Keep the previous blobs but tell the user instead of
                 // silently saving a project without their latest plugin settings.
-                None => self.report_error(
-                    tr(
-                        "Hosted plugin states could not be captured (audio still running): the saved project may miss the latest plugin settings",
-                        "L'état des plugins hébergés n'a pas pu être capturé (audio toujours actif) : le projet enregistré peut ne pas contenir leurs derniers réglages",
-                    )
-                    .to_string(),
-                ),
+                None => {
+                    success = false;
+                    self.report_error(
+                        tr(
+                            "Hosted plugin states could not be captured (audio still running): the saved project may miss the latest plugin settings",
+                            "L'état des plugins hébergés n'a pas pu être capturé (audio toujours actif) : le projet enregistré peut ne pas contenir leurs derniers réglages",
+                        )
+                        .to_string(),
+                    );
+                }
             }
         }
         self.persist_plan();
+        success
     }
 
     fn report_error(&self, message: String) {
@@ -9678,6 +9692,29 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         fake_audio.join().expect("fake audio thread");
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn snapshot_checked_reports_capture_failure_when_audio_does_not_pause() {
+        let Some(gain_path) = bundled_path("gain.vst3") else {
+            return;
+        };
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), noop_edit());
+        slot.activate(48_000.0, 64);
+        slot.shared().request_add_plugin(gain_path);
+        let _ = wait_graph(&slot, "gain added", |graph| graph.nodes.len() == 3);
+        // No audio thread acknowledges the pause request: the loader capture times out and
+        // snapshot_checked must report an error instead of returning stale plugin blobs.
+        let result = slot
+            .persisted_patch()
+            .snapshot_checked(Duration::from_millis(600));
+        assert!(
+            result.is_err(),
+            "snapshot_checked must fail when the audio thread never pauses"
+        );
         slot.deactivate();
         drop(slot);
     }

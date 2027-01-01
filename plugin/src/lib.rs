@@ -326,7 +326,13 @@ fn restore_standalone_autosave(slot: &PluginSlot) {
 
 /// Saves the standalone executable's current graph/plugins on exit. Runs on the main thread only.
 fn save_standalone_autosave(params: &TogetherParams) {
-    let patch = params.persisted_patch().snapshot();
+    // Never write an autosave with stale hosted-plugin states: skip it if the capture failed.
+    let Ok(patch) = params
+        .persisted_patch()
+        .snapshot_checked(std::time::Duration::from_millis(500))
+    else {
+        return;
+    };
     let _ = presets::write_preset_file(&presets::standalone_autosave_path(), &patch);
 }
 

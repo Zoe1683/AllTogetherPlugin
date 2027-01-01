@@ -819,12 +819,24 @@ impl Default for BrowserSettingsStore {
     }
 }
 
-impl Drop for BrowserSettingsStore {
-    fn drop(&mut self) {
+impl BrowserSettingsStore {
+    /// Closes the worker channel and waits until every queued write has been saved. The store
+    /// must not be used afterwards. Used by tests; `Drop` never blocks.
+    #[cfg(test)]
+    pub fn flush(&self) {
         lock(&self.sender).take();
         if let Some(join) = lock(&self.join).take() {
             let _ = join.join();
         }
+    }
+}
+
+impl Drop for BrowserSettingsStore {
+    fn drop(&mut self) {
+        // Close the channel so the worker drains queued writes and exits on its own; never block
+        // the host GUI thread joining it (writes are atomic temp-file + rename).
+        lock(&self.sender).take();
+        let _ = lock(&self.join).take();
     }
 }
 
@@ -880,6 +892,9 @@ struct FavoritesShared {
 
 enum FavoritesCommand {
     Save(Vec<String>),
+    /// Toggle requested before the initial file load finished: the worker applies it to the
+    /// loaded set so an early click is never lost.
+    Toggle(String),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -959,10 +974,23 @@ impl FavoritesStore {
     /// Toggles `key` immediately in memory and persists the new set asynchronously.
     /// Returns whether the key is now a favorite.
     pub fn toggle(&self, key: &str) -> bool {
-        let (is_favorite, list) = {
+        let loaded = {
             let mut state = lock(&self.shared.state);
             if !state.loaded {
-                // Do not overwrite the favorites file with defaults before it was loaded.
+                // Queue the toggle so the worker applies it to the real loaded file instead of
+                // overwriting it with defaults.
+                drop(state);
+                let send_failed = match lock(&self.sender).as_ref() {
+                    Some(sender) => sender
+                        .send(FavoritesCommand::Toggle(key.to_string()))
+                        .is_err(),
+                    None => true,
+                };
+                if send_failed {
+                    let mut state = lock(&self.shared.state);
+                    state.error = Some(tr("Could not save favorites.", "Impossible d'enregistrer les favoris.").to_string());
+                    self.shared.revision.fetch_add(1, Ordering::Release);
+                }
                 return false;
             }
             let now = if state.favorites.remove(key) {
@@ -978,7 +1006,7 @@ impl FavoritesStore {
             (now, list)
         };
         let send_failed = match lock(&self.sender).as_ref() {
-            Some(sender) => sender.send(FavoritesCommand::Save(list)).is_err(),
+            Some(sender) => sender.send(FavoritesCommand::Save(loaded.1)).is_err(),
             None => true,
         };
         if send_failed {
@@ -986,7 +1014,7 @@ impl FavoritesStore {
             state.error = Some(tr("Could not save favorites.", "Impossible d'enregistrer les favoris.").to_string());
             self.shared.revision.fetch_add(1, Ordering::Release);
         }
-        is_favorite
+        loaded.0
     }
 }
 
@@ -996,12 +1024,24 @@ impl Default for FavoritesStore {
     }
 }
 
-impl Drop for FavoritesStore {
-    fn drop(&mut self) {
+impl FavoritesStore {
+    /// Closes the worker channel and waits until every queued write has been saved. The store
+    /// must not be used afterwards. Used by tests; `Drop` never blocks.
+    #[cfg(test)]
+    pub fn flush(&self) {
         lock(&self.sender).take();
         if let Some(join) = lock(&self.join).take() {
             let _ = join.join();
         }
+    }
+}
+
+impl Drop for FavoritesStore {
+    fn drop(&mut self) {
+        // Close the channel so the worker drains queued writes and exits on its own; never block
+        // the host GUI thread joining it (writes are atomic temp-file + rename).
+        lock(&self.sender).take();
+        let _ = lock(&self.join).take();
     }
 }
 
@@ -1022,6 +1062,19 @@ fn favorites_worker(
         match command {
             FavoritesCommand::Save(list) => {
                 let favorites: HashSet<String> = list.into_iter().collect();
+                let result = save_favorites_file(&path, &favorites);
+                let mut state = lock(&shared.state);
+                state.error = result.err();
+                shared.revision.fetch_add(1, Ordering::Release);
+            }
+            FavoritesCommand::Toggle(key) => {
+                let favorites = {
+                    let mut state = lock(&shared.state);
+                    if !state.favorites.remove(&key) {
+                        state.favorites.insert(key);
+                    }
+                    state.favorites.clone()
+                };
                 let result = save_favorites_file(&path, &favorites);
                 let mut state = lock(&shared.state);
                 state.error = result.err();
@@ -1235,7 +1288,7 @@ mod tests {
         assert_eq!(store.snapshot().favorites.len(), 2);
         assert!(!store.toggle("key-a"));
         assert_eq!(store.snapshot().favorites.len(), 1);
-        drop(store);
+        store.flush();
 
         let reopened = FavoritesStore::with_path(path.clone());
         let snapshot = wait_loaded(&reopened);
@@ -1243,6 +1296,22 @@ mod tests {
         assert!(!snapshot.favorites.contains("key-a"));
         assert!(snapshot.error.is_none());
         drop(reopened);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn favorites_toggle_before_load_is_not_lost() {
+        let path = temp_file("early-toggle");
+        let store = FavoritesStore::with_path(path.clone());
+        // Toggle immediately, possibly before the worker finished loading the (missing) file.
+        let _ = store.toggle("early-key");
+        store.flush();
+        let (favorites, warning) = load_favorites_file(&path);
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(
+            favorites.contains("early-key"),
+            "an early favorite click must be applied to the loaded file, got {favorites:?}"
+        );
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1458,7 +1527,7 @@ mod tests {
         assert_eq!(current.settings.group_mode, BrowserGroupMode::Folders);
         assert_eq!(current.settings.folders[0].name, "Pianos");
         assert_eq!(current.settings.panel_width, Some(300.0));
-        drop(store);
+        store.flush();
 
         let reopened = BrowserSettingsStore::with_path(path.clone());
         let snapshot = wait_loaded(&reopened);

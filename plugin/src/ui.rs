@@ -317,6 +317,8 @@ struct DialogState {
     result: Option<PathBuf>,
     /// Error if the dialog thread could not be started.
     error: Option<String>,
+    /// UI epoch when the dialog was opened; results from a previous patch load are ignored.
+    epoch: u64,
 }
 
 fn lock_dialog(dialog: &Mutex<DialogState>) -> MutexGuard<'_, DialogState> {
@@ -389,7 +391,7 @@ fn spawn_preset_task(
 
 /// Opens the plugin file picker on its own thread (showing it synchronously inside the egui
 /// callback would run a nested modal loop on the editor thread and can re-enter egui).
-fn open_plugin_dialog(dialog: &Arc<Mutex<DialogState>>) {
+fn open_plugin_dialog(dialog: &Arc<Mutex<DialogState>>, epoch: u64) {
     let mut guard = lock_dialog(dialog);
     if guard.open {
         return;
@@ -397,6 +399,7 @@ fn open_plugin_dialog(dialog: &Arc<Mutex<DialogState>>) {
     guard.open = true;
     guard.result = None;
     guard.error = None;
+    guard.epoch = epoch;
     let dialog_state = Arc::clone(dialog);
     match std::thread::Builder::new()
         .name("together-plugin-dialog".to_string())
@@ -420,7 +423,7 @@ fn open_plugin_dialog(dialog: &Arc<Mutex<DialogState>>) {
 }
 
 /// Opens the folder picker used to add a user wavetable folder on its own thread.
-fn open_wavetable_folder_dialog(dialog: &Arc<Mutex<DialogState>>) {
+fn open_wavetable_folder_dialog(dialog: &Arc<Mutex<DialogState>>, epoch: u64) {
     let mut guard = lock_dialog(dialog);
     if guard.open {
         return;
@@ -428,6 +431,7 @@ fn open_wavetable_folder_dialog(dialog: &Arc<Mutex<DialogState>>) {
     guard.open = true;
     guard.result = None;
     guard.error = None;
+    guard.epoch = epoch;
     let dialog_state = Arc::clone(dialog);
     match std::thread::Builder::new()
         .name("together-plugin-dialog".to_string())
@@ -454,7 +458,7 @@ fn open_wavetable_folder_dialog(dialog: &Arc<Mutex<DialogState>>) {
 }
 
 /// Opens the WAV picker used by the Sampler and Granular modules on its own thread.
-fn open_sample_file_dialog(dialog: &Arc<Mutex<DialogState>>) {
+fn open_sample_file_dialog(dialog: &Arc<Mutex<DialogState>>, epoch: u64) {
     let mut guard = lock_dialog(dialog);
     if guard.open {
         return;
@@ -462,6 +466,7 @@ fn open_sample_file_dialog(dialog: &Arc<Mutex<DialogState>>) {
     guard.open = true;
     guard.result = None;
     guard.error = None;
+    guard.epoch = epoch;
     let dialog_state = Arc::clone(dialog);
     match std::thread::Builder::new()
         .name("together-plugin-dialog".to_string())
@@ -497,28 +502,33 @@ fn open_sample_file_dialog(dialog: &Arc<Mutex<DialogState>>) {
 }
 
 /// Background task state for saving a finished recording to disk.
+type SampleRecordResult = (u64, Result<(NodeId, usize, PathBuf), String>);
+
 #[derive(Default)]
 struct SampleRecordTask {
     running: bool,
-    result: Option<Result<(NodeId, usize, PathBuf), String>>,
+    /// Finished recordings waiting to be applied by the next UI frame (queue so a result is
+    /// never overwritten before the UI consumes it).
+    results: std::collections::VecDeque<SampleRecordResult>,
 }
 
 fn lock_sample_record_task(task: &Mutex<SampleRecordTask>) -> MutexGuard<'_, SampleRecordTask> {
     task.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Runs the recording snapshot + WAV writing off the UI and audio threads.
+/// Runs the recording snapshot + WAV writing off the UI and audio threads. Returns `false`
+/// when a previous save is still running (the caller keeps the take/recording state intact).
 fn spawn_sample_record_task(
     task: &Arc<Mutex<SampleRecordTask>>,
+    epoch: u64,
     work: impl FnOnce() -> Result<(NodeId, usize, PathBuf), String> + Send + 'static,
-) {
+) -> bool {
     {
         let mut guard = lock_sample_record_task(task);
         if guard.running {
-            return;
+            return false;
         }
         guard.running = true;
-        guard.result = None;
     }
     let task_state = Arc::clone(task);
     let spawned = std::thread::Builder::new()
@@ -534,16 +544,20 @@ fn spawn_sample_record_task(
                 });
             let mut guard = lock_sample_record_task(&task_state);
             guard.running = false;
-            guard.result = Some(result);
+            guard.results.push_back((epoch, result));
         });
     if let Err(error) = spawned {
         let mut guard = lock_sample_record_task(task);
         guard.running = false;
-        guard.result = Some(Err(tr_fmt!(
-            "could not save the recording: {error}",
-            "impossible d'enregistrer la capture : {error}"
-        )));
+        guard.results.push_back((
+            epoch,
+            Err(tr_fmt!(
+                "could not save the recording: {error}",
+                "impossible d'enregistrer la capture : {error}"
+            )),
+        ));
     }
+    true
 }
 
 /// Applies a newly loaded/recorded sample path to slot `slot` of a Sampler / Granular node state.
@@ -588,20 +602,27 @@ fn set_node_sample_from_shared(
 /// Picks up the WAV file picked for a Sampler / Granular module and applies finished recordings
 /// saved by the background task. Thread-safe to call every frame (results are `take`n).
 fn poll_sample_tasks(state: &mut UiState, shared: &Arc<SlotShared>) {
-    let (sample_dialog_open, sample_dialog_result, sample_dialog_error) = {
+    let (sample_dialog_open, sample_dialog_result, sample_dialog_error, sample_dialog_epoch) = {
         let mut dialog = lock_dialog(&state.sample_dialog);
-        (dialog.open, dialog.result.take(), dialog.error.take())
+        (
+            dialog.open,
+            dialog.result.take(),
+            dialog.error.take(),
+            dialog.epoch,
+        )
     };
     let sample_dialog_was_open = state.sample_dialog_was_open;
     state.sample_dialog_was_open = sample_dialog_open;
     if let Some(path) = sample_dialog_result {
         if let Some((node_id, slot)) = state.sample_dialog_target.take() {
-            set_node_sample_from_shared(
-                shared,
-                node_id,
-                slot,
-                path.to_string_lossy().into_owned(),
-            );
+            if sample_dialog_epoch == state.epoch {
+                set_node_sample_from_shared(
+                    shared,
+                    node_id,
+                    slot,
+                    path.to_string_lossy().into_owned(),
+                );
+            }
         }
     } else if sample_dialog_was_open && !sample_dialog_open {
         state.sample_dialog_target = None;
@@ -610,11 +631,16 @@ fn poll_sample_tasks(state: &mut UiState, shared: &Arc<SlotShared>) {
         state.sample_dialog_target = None;
         state.local_error = Some((error, Instant::now()));
     }
-    let sample_record_result = {
+    let sample_record_results: Vec<_> = {
         let mut task = lock_sample_record_task(&state.sample_record_task);
-        task.result.take()
+        task.results.drain(..).collect()
     };
-    if let Some(result) = sample_record_result {
+    for (epoch, result) in sample_record_results {
+        if epoch != state.epoch {
+            // The patch was replaced while the take was being saved: do not apply it to a node
+            // id that may now belong to a different plugin/module.
+            continue;
+        }
         match result {
             Ok((node_id, slot, path)) => {
                 set_node_sample_from_shared(
@@ -925,6 +951,9 @@ struct ModuleValueEditState {
 pub struct UiState {
     /// Last graph generation whose hosted defaults were pushed to the host parameters.
     applied_generation: u64,
+    /// Monotonic UI epoch bumped when a patch is loaded/restored: async dialog/record results
+    /// started under a previous epoch are ignored instead of touching reused node ids.
+    epoch: u64,
     /// Shared with the file-dialog thread while a dialog is open.
     dialog: Arc<Mutex<DialogState>>,
     dialog_was_open: bool,
@@ -950,6 +979,9 @@ pub struct UiState {
     hover_value: Option<f32>,
     canvas: CanvasState,
     thumbnails: HashMap<NodeId, ThumbnailEntry>,
+    /// Per-editor-instance token mixed into thumbnail cache file names so two plugin instances
+    /// or projects never share/collide on the same on-disk thumbnail file.
+    thumbnail_token: u64,
     /// Undo/redo requests coming from the low-level keyboard hook (never the audio thread).
     shortcuts: Arc<ShortcutBridge>,
     /// Text input events captured by the low-level keyboard hook while a text field has focus.
@@ -1174,6 +1206,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             applied_generation: 0,
+            epoch: 0,
             dialog: Arc::new(Mutex::new(DialogState::default())),
             dialog_was_open: false,
             pending_add_position: None,
@@ -1190,6 +1223,7 @@ impl Default for UiState {
             hover_value: None,
             canvas: CanvasState::default(),
             thumbnails: HashMap::new(),
+            thumbnail_token: next_thumbnail_token(),
             shortcuts: Arc::new(ShortcutBridge::new()),
             text_input: Arc::new(TextInputBridge::new()),
             presets_rect: None,
@@ -1585,6 +1619,9 @@ struct CanvasView {
     pan: Vec2,
     zoom: f32,
 }
+
+/// Automatic thumbnail capture attempts after opening an editor before giving up.
+const MAX_THUMBNAIL_CAPTURE_ATTEMPTS: u32 = 8;
 
 #[derive(Default)]
 struct ThumbnailEntry {
@@ -4728,8 +4765,33 @@ fn cancel_drag(canvas: &mut CanvasState, graph: &GraphInfo) {
 // Thumbnails
 // ---------------------------------------------------------------------------------------------
 
-fn thumbnail_cache_path(plugin_path: &Path, plugin_id: Option<&str>, node: NodeId) -> PathBuf {
+/// Unique per-editor-instance token for thumbnail cache names.
+fn next_thumbnail_token() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let counter = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    nanos.hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    counter.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn thumbnail_cache_path(
+    plugin_path: &Path,
+    plugin_id: Option<&str>,
+    node: NodeId,
+    instance_token: u64,
+) -> PathBuf {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // Mix the editor instance token first so two plugin instances (or two projects with the
+    // same node ids) never read/write each other's thumbnail file.
+    instance_token.hash(&mut hasher);
+    "\0".hash(&mut hasher);
     plugin_path.to_string_lossy().to_lowercase().hash(&mut hasher);
     // Shell modules (Waves WaveShell, multi-plugin CLAP libraries) expose several plugins from
     // the same file: key the cache by plugin class id as well so each plugin has its own preview.
@@ -4790,9 +4852,9 @@ fn update_thumbnails(
     ctx: &egui::Context,
     graph: &GraphInfo,
     thumbnails: &mut HashMap<NodeId, ThumbnailEntry>,
+    instance_token: u64,
 ) -> (Option<String>, Option<String>, bool) {
-    let ids: HashSet<NodeId> = graph.nodes.iter().map(|node| node.id).collect();
-    thumbnails.retain(|id, _| ids.contains(id));
+    thumbnails.retain(|id, _| graph.nodes.iter().any(|node| node.id == *id));
     let mut editor_error = None;
     let mut capture_error = None;
     let mut captured = false;
@@ -4807,7 +4869,8 @@ fn update_thumbnails(
         let plugin_id = node.plugin_id.as_deref();
         let entry = thumbnails.entry(node.id).or_default();
         if entry.path.as_deref() != Some(plugin_path) || entry.plugin_id.as_deref() != plugin_id {
-            let cache_path = thumbnail_cache_path(plugin_path, plugin_id, node.id);
+            let cache_path =
+                thumbnail_cache_path(plugin_path, plugin_id, node.id, instance_token);
             *entry = ThumbnailEntry {
                 path: Some(plugin_path.to_path_buf()),
                 plugin_id: plugin_id.map(str::to_owned),
@@ -4830,9 +4893,8 @@ fn update_thumbnails(
                 // capture succeeded further refreshes are manual (context menu / toolbar).
                 const CAPTURE_DELAY: Duration = Duration::from_millis(600);
                 const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(500);
-                const MAX_CAPTURE_ATTEMPTS: u32 = 8;
                 let capture_due = !entry.capture_done
-                    && entry.capture_attempts < MAX_CAPTURE_ATTEMPTS
+                    && entry.capture_attempts < MAX_THUMBNAIL_CAPTURE_ATTEMPTS
                     && opened_at.elapsed() >= CAPTURE_DELAY
                     && entry
                         .last_capture_attempt
@@ -7721,7 +7783,7 @@ fn draw_sample_module_buttons(
                 && state.sample_dialog_target.is_none()
             {
                 state.sample_dialog_target = Some((node.id, control.selected_sample_slot()));
-                open_sample_file_dialog(&state.sample_dialog);
+                open_sample_file_dialog(&state.sample_dialog, state.epoch);
             }
             let _ = response.on_hover_text(tr(
                 "Load an audio file: WAV (PCM 8/16/24/32-bit, float 32/64-bit), MP3, FLAC, OGG Vorbis or AIFF",
@@ -7746,6 +7808,19 @@ fn draw_sample_module_buttons(
             let response = ui.put(screen, button);
             if !pointer_over_overlay && response.clicked() {
                 if recording {
+                    if lock_sample_record_task(&state.sample_record_task).running {
+                        // Keep recording so the take is not lost: the user can stop again once
+                        // the previous save finished.
+                        state.local_error = Some((
+                            tr(
+                                "The previous take is still being saved; retry in a moment",
+                                "La prise précédente est encore en cours d'enregistrement ; réessayez dans un instant",
+                            )
+                            .to_string(),
+                            Instant::now(),
+                        ));
+                        return;
+                    }
                     control.set_recording(false);
                     let Some(control_arc) = node.module.clone() else {
                         return;
@@ -7761,7 +7836,7 @@ fn draw_sample_module_buttons(
                     let path = dir.join(format!("take-{node_id}-{stamp}.wav"));
                     let slot = control.selected_sample_slot();
                     let task = Arc::clone(&state.sample_record_task);
-                    spawn_sample_record_task(&task, move || {
+                    let spawned = spawn_sample_record_task(&task, state.epoch, move || {
                         let snapshot_name = format!("take-{node_id}.wav");
                         let sample = control_arc
                             .recorded_snapshot(&snapshot_name)
@@ -7782,6 +7857,19 @@ fn draw_sample_module_buttons(
                         host_core::sample::write_wav_file(&path, &sample)?;
                         Ok((node_id, slot, path))
                     });
+                    if !spawned {
+                        // Another thread grabbed the task between the check above and the spawn:
+                        // resume recording instead of dropping the take.
+                        control.set_recording(true);
+                        state.local_error = Some((
+                            tr(
+                                "The previous take is still being saved; retry in a moment",
+                                "La prise précédente est encore en cours d'enregistrement ; réessayez dans un instant",
+                            )
+                            .to_string(),
+                            Instant::now(),
+                        ));
+                    }
                 } else if lock_sample_record_task(&state.sample_record_task).running {
                     // Starting a new recording resets the recorder buffer; wait until the
                     // previous take has been snapshotted and written by the background task.
@@ -7830,6 +7918,9 @@ fn paint_node(
     selected: bool,
     hovered: bool,
     texture: Option<&egui::TextureHandle>,
+    // True when automatic thumbnail capture exhausted its retries (avoid an endless
+    // "Capturing..." placeholder while the editor stays open).
+    capture_failed: bool,
     meter_levels: &HashMap<(NodeId, usize), f32>,
     hover_value: &mut Option<f32>,
     pointer_screen: Option<Pos2>,
@@ -8079,7 +8170,15 @@ fn paint_node(
                 } else if !has_editor {
                     tr("No editor", "Pas d'interface").to_string()
                 } else if node.editor.as_ref().is_some_and(|editor| editor.is_open()) {
-                    tr("Capturing…", "Capture en cours…").to_string()
+                    if capture_failed {
+                        tr(
+                            "Thumbnail unavailable — double-click: open editor",
+                            "Miniature indisponible — double-clic : ouvrir l'interface",
+                        )
+                        .to_string()
+                    } else {
+                        tr("Capturing…", "Capture en cours…").to_string()
+                    }
                 } else {
                     tr("Thumbnail pending — double-click: open editor", "Miniature en attente — double-clic : ouvrir l'interface").to_string()
                 };
@@ -12278,7 +12377,7 @@ fn draw_wavetable_selector_controls(
                 )
             }).inner;
             if response.clicked() {
-                open_wavetable_folder_dialog(&state.wavetable_dialog);
+                open_wavetable_folder_dialog(&state.wavetable_dialog, state.epoch);
             }
             let _ = response.on_hover_text(tr(
                 "Add user wavetable folders (.wt / .wav); the list refreshes automatically",
@@ -15308,6 +15407,8 @@ fn show_context_menu(
     pending_add_position: &mut Option<(f32, f32)>,
     dialog: &Arc<Mutex<DialogState>>,
     thumbnails: &mut HashMap<NodeId, ThumbnailEntry>,
+    thumbnail_token: u64,
+    epoch: u64,
     editor_error: &mut Option<String>,
     capture_error: &mut Option<String>,
 ) {
@@ -15980,7 +16081,7 @@ fn show_context_menu(
     match action {
         MenuAction::AddPlugin => {
             *pending_add_position = Some(menu.canvas_pos);
-            open_plugin_dialog(dialog);
+            open_plugin_dialog(dialog, epoch);
         }
         MenuAction::AddMixer(lanes) => {
             shared.request_add_mixer_at(lanes, Some(menu.canvas_pos));
@@ -16014,7 +16115,12 @@ fn show_context_menu(
         MenuAction::CaptureThumbnail(id) => {
             if let Some(node) = graph.nodes.iter().find(|node| node.id == id) {
                 if let (Some(editor), Some(plugin_path)) = (&node.editor, &node.plugin_path) {
-                    let cache_path = thumbnail_cache_path(plugin_path, node.plugin_id.as_deref(), id);
+                    let cache_path = thumbnail_cache_path(
+                        plugin_path,
+                        node.plugin_id.as_deref(),
+                        id,
+                        thumbnail_token,
+                    );
                     match editor.capture(&cache_path) {
                         Ok(()) => {
                             *capture_error = None;
@@ -16120,8 +16226,9 @@ fn draw_canvas_inner(
         return;
     };
 
+    let thumbnail_token = state.thumbnail_token;
     let (thumb_error, capture_error, captured) =
-        update_thumbnails(ui.ctx(), graph, &mut state.thumbnails);
+        update_thumbnails(ui.ctx(), graph, &mut state.thumbnails, thumbnail_token);
     if let Some(error) = thumb_error {
         state.editor_error = Some(error);
     }
@@ -16398,6 +16505,9 @@ fn draw_canvas_inner(
             .thumbnails
             .get(&node.id)
             .and_then(|entry| entry.texture.as_ref());
+        let capture_failed = state.thumbnails.get(&node.id).is_some_and(|entry| {
+            !entry.capture_done && entry.capture_attempts >= MAX_THUMBNAIL_CAPTURE_ATTEMPTS
+        });
         let sequencer_page = state
             .canvas
             .sequencer_pages
@@ -16428,6 +16538,7 @@ fn draw_canvas_inner(
             state.canvas.selected_node == Some(layout.id),
             hovered_node == Some(layout.id),
             texture,
+            capture_failed,
             &state.canvas.meter_levels,
             &mut state.hover_value,
             pointer_over_canvas,
@@ -16758,6 +16869,8 @@ fn draw_canvas_inner(
         &mut state.pending_add_position,
         &state.dialog,
         &mut state.thumbnails,
+        state.thumbnail_token,
+        state.epoch,
         &mut state.editor_error,
         &mut state.capture_error,
     );
@@ -18953,7 +19066,12 @@ fn draw_macro_strip(
         });
         match capture_target {
             Some((node_id, editor, path, plugin_id)) => {
-                let cache_path = thumbnail_cache_path(&path, plugin_id.as_deref(), node_id);
+                let cache_path = thumbnail_cache_path(
+                    &path,
+                    plugin_id.as_deref(),
+                    node_id,
+                    state.thumbnail_token,
+                );
                 match editor.capture(&cache_path) {
                     Ok(()) => {
                         state.capture_error = None;
@@ -20987,6 +21105,7 @@ fn poll_preset_task(
             state.local_error = None;
             state.editor_error = None;
             state.capture_error = None;
+            state.epoch = state.epoch.wrapping_add(1);
             // Node/parameter ids may be reused by the loaded patch: drop every UI reference
             // keyed by the old node/macro ids so stale selections, collapsed cards or dialogs do
             // not leak onto the newly loaded graph.
@@ -23046,7 +23165,7 @@ fn draw_browser_settings_view(ui: &mut Ui, state: &mut UiState) {
         .add(egui::Button::new(tr("+ Add wavetable folder...", "+ Ajouter un dossier de wavetables...")).small())
         .clicked()
     {
-        open_wavetable_folder_dialog(&state.wavetable_dialog);
+        open_wavetable_folder_dialog(&state.wavetable_dialog, state.epoch);
     }
     if state.wavetable_folders.is_empty() {
         ui.label(
@@ -23276,9 +23395,6 @@ fn apply_browser_action(
             state.browser_selected = Some(key);
         }
         BrowserRowAction::ToggleFavorite(entry_index) => {
-            if state.favorites_store.is_some() && !state.browser_favorites_loaded {
-                return;
-            }
             let Some(entry) = snapshot.cache.entries.get(entry_index) else {
                 return;
             };
@@ -24220,9 +24336,14 @@ pub fn ui_update(
         egui_ctx.set_visuals(visuals);
     }
 
-    let (dialog_open, dialog_result, dialog_error) = {
+    let (dialog_open, dialog_result, dialog_error, dialog_epoch) = {
         let mut dialog = lock_dialog(&state.dialog);
-        (dialog.open, dialog.result.take(), dialog.error.take())
+        (
+            dialog.open,
+            dialog.result.take(),
+            dialog.error.take(),
+            dialog.epoch,
+        )
     };
     let was_open = state.dialog_was_open;
     state.dialog_was_open = dialog_open;
@@ -24232,7 +24353,9 @@ pub fn ui_update(
     }
     if let Some(path) = dialog_result {
         let position = state.pending_add_position.take();
-        shared.request_add_plugin_at(path, position);
+        if dialog_epoch == state.epoch {
+            shared.request_add_plugin_at(path, position);
+        }
     }
     if let Some(error) = dialog_error {
         state.local_error = Some((error, Instant::now()));
@@ -24241,7 +24364,11 @@ pub fn ui_update(
     // Pick up the folder picked in the scan folder dialog (dialog runs on its own thread).
     let (folder_dialog_open, folder_dialog_result, folder_dialog_error) = {
         let mut dialog = lock_dialog(&state.folder_dialog);
-        (dialog.open, dialog.result.take(), dialog.error.take())
+        (
+            dialog.open,
+            dialog.result.take(),
+            dialog.error.take(),
+        )
     };
     state.folder_dialog_was_open = folder_dialog_open;
     if let Some(path) = folder_dialog_result {
@@ -24254,13 +24381,20 @@ pub fn ui_update(
     }
 
     // Pick up the folder picked for the wavetable generator user folders.
-    let (wavetable_dialog_open, wavetable_dialog_result, wavetable_dialog_error) = {
+    let (wavetable_dialog_open, wavetable_dialog_result, wavetable_dialog_error, wavetable_dialog_epoch) = {
         let mut dialog = lock_dialog(&state.wavetable_dialog);
-        (dialog.open, dialog.result.take(), dialog.error.take())
+        (
+            dialog.open,
+            dialog.result.take(),
+            dialog.error.take(),
+            dialog.epoch,
+        )
     };
     state.wavetable_dialog_was_open = wavetable_dialog_open;
     if let Some(path) = wavetable_dialog_result {
-        add_wavetable_folder(state, path);
+        if wavetable_dialog_epoch == state.epoch {
+            add_wavetable_folder(state, path);
+        }
     }
     if let Some(error) = wavetable_dialog_error {
         state.local_error = Some((error, Instant::now()));
@@ -26101,6 +26235,7 @@ mod tests {
 
         // A fresh store instance (plugin/editor restart) reloads the favorite from disk.
         drop(state);
+        store.flush();
         drop(store);
         let reopened = FavoritesStore::with_path(favorites_path.clone());
         let start = Instant::now();
@@ -26418,6 +26553,7 @@ mod tests {
 
         drop(state);
         drop(slot);
+        store.flush();
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -35044,22 +35180,26 @@ mod tests {
     #[test]
     fn thumbnail_cache_path_separates_classes_sharing_a_shell_path() {
         let shell = Path::new(r"C:\Program Files\Common Files\VST3\WaveShell1-VST3 17.1_x64.vst3");
-        let magma = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 8);
-        let irlive = thumbnail_cache_path(shell, Some("43545356-4549-6953-726C-697665207374"), 8);
-        let no_id = thumbnail_cache_path(shell, None, 8);
+        let magma = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 8, 1);
+        let irlive = thumbnail_cache_path(shell, Some("43545356-4549-6953-726C-697665207374"), 8, 1);
+        let no_id = thumbnail_cache_path(shell, None, 8, 1);
         assert_ne!(magma, irlive, "each shell plugin needs its own thumbnail cache");
         assert_ne!(magma, no_id);
         assert_eq!(
             magma,
-            thumbnail_cache_path(shell, Some("42545356-4654-6d53-6167-6d61206c696c"), 8),
+            thumbnail_cache_path(shell, Some("42545356-4654-6d53-6167-6d61206c696c"), 8, 1),
             "the class id part of the cache key is case-insensitive"
         );
         // Two nodes hosting the same plugin (different presets/instruments) must not overwrite
         // each other's capture.
-        let first = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 8);
-        let second = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 9);
+        let first = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 8, 1);
+        let second = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 9, 1);
         assert_eq!(first, magma);
         assert_ne!(first, second);
+        // Two editor instances/projects with the same plugin and node id must not collide either.
+        let other_instance =
+            thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"), 8, 2);
+        assert_ne!(other_instance, first);
     }
 
     #[test]
