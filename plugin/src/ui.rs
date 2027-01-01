@@ -20,8 +20,10 @@ use crate::egui::{
     Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 use host_core::graph::{
-    sanitize_midi_channel_filter, Connection, NodeId, NodeKind, PortRef, PortType,
-    MAX_OUTPUT_PORTS, MIDI_CHANNEL_COUNT,
+    mixer_parameter_apply, mixer_parameter_default_normalized, mixer_parameter_from_settings,
+    mixer_parameter_id, mixer_parameter_lane_kind, sanitize_midi_channel_filter, Connection,
+    MixerParamKind, NodeId, NodeKind, PortRef, PortType, MAX_OUTPUT_PORTS, MIDI_CHANNEL_COUNT,
+    MIXER_GAIN_MAX,
 };
 use host_core::i18n::{language, set_language, tr, Language};
 use host_core::tr_fmt;
@@ -65,7 +67,8 @@ use crate::slot::{
 use crate::theme::*;
 use crate::usage::{ProcessUsage, ProcessUsageSampler};
 use crate::widgets::{
-    fine_drag_normalized_delta, format_gain_db, knob_angle, paint_meter, paint_star, RotaryKnob,
+    fine_drag_normalized_delta, format_gain_db, knob_angle, paint_meter, paint_rotary_knob,
+    paint_star, RotaryKnob,
 };
 use crate::{HostParamState, PendingHostEdits, TogetherParams};
 
@@ -1375,6 +1378,9 @@ struct CanvasState {
     last_frame: Option<Instant>,
     /// Smooth oscillator display phases (UI-time extrapolated between audio blocks).
     oscillator_animations: HashMap<NodeId, OscillatorAnimation>,
+    /// Mixer parameter touched during canvas input this frame (recorded for recent-touched and
+    /// learn mode after input handling finishes).
+    pending_param_touch: Option<(NodeId, ParamId)>,
 }
 
 /// UI-side phase follower of one Oscillator card: it advances the phase marker at the reported
@@ -1469,6 +1475,7 @@ impl Default for CanvasState {
             meter_levels: HashMap::new(),
             last_frame: None,
             oscillator_animations: HashMap::new(),
+            pending_param_touch: None,
         }
     }
 }
@@ -1580,6 +1587,7 @@ enum Hit {
     OutputToggle { node: NodeId },
     ModuleCollapseToggle { node: NodeId },
     MixerFader { node: NodeId, lane: usize },
+    MixerGain { node: NodeId, lane: usize },
     MixerButton { node: NodeId, lane: usize, solo: bool },
     MixerKnob { node: NodeId },
     /// Pointer over a built-in module's controls (widgets handle it; the card itself is not dragged).
@@ -3830,6 +3838,97 @@ fn mixer_lane_center(lane: usize) -> f32 {
     MIXER_PAD_X + lane as f32 * MIXER_LANE_W + MIXER_LANE_W * 0.5
 }
 
+/// Canvas-space rect of the gain readout above a mixer fader (click opens keyboard entry).
+fn mixer_gain_readout_rect_canvas(node_rect: Rect, lane: usize) -> Rect {
+    let cx = node_rect.min.x + mixer_lane_center(lane);
+    Rect::from_min_max(
+        pos2(cx - 27.0, node_rect.min.y + 33.0),
+        pos2(cx + 27.0, node_rect.min.y + 55.0),
+    )
+}
+
+/// Localized display text of one mixer parameter value.
+fn mixer_parameter_display_text(kind: MixerParamKind, normalized: f32) -> String {
+    let normalized = if normalized.is_finite() {
+        normalized.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    match kind {
+        MixerParamKind::Gain => format_gain_db(normalized * MIXER_GAIN_MAX),
+        MixerParamKind::Pan => {
+            let pan = normalized * 2.0 - 1.0;
+            if pan.abs() < 0.005 {
+                tr("C", "C").to_string()
+            } else if pan < 0.0 {
+                format!("L {:.0}", -pan * 100.0)
+            } else {
+                format!("R {:.0}", pan * 100.0)
+            }
+        }
+        MixerParamKind::Mute | MixerParamKind::Solo => {
+            if normalized >= 0.5 {
+                tr("On", "Activé").to_string()
+            } else {
+                tr("Off", "Désactivé").to_string()
+            }
+        }
+    }
+}
+
+/// Parses a typed mixer parameter value (dB for gain, L/R/C or percentage for pan, On/Off for
+/// mute/solo) into a normalized `0..=1` value. Returns `None` on invalid input.
+fn parse_mixer_parameter_input(kind: MixerParamKind, input: &str) -> Option<f32> {
+    let cleaned = input.trim().replace(',', ".");
+    if cleaned.is_empty() {
+        return None;
+    }
+    match kind {
+        MixerParamKind::Gain => {
+            let lower = cleaned.to_lowercase();
+            if matches!(lower.as_str(), "-inf" | "-infini" | "-infinity" | "inf" | "infini") {
+                return Some(0.0);
+            }
+            let number_text = lower
+                .strip_suffix("db")
+                .unwrap_or(&lower)
+                .trim();
+            let db: f64 = number_text.parse().ok()?;
+            if !db.is_finite() {
+                return None;
+            }
+            let gain = 10.0f64.powf(db / 20.0);
+            if !gain.is_finite() {
+                return None;
+            }
+            Some(((gain / f64::from(MIXER_GAIN_MAX)) as f32).clamp(0.0, 1.0))
+        }
+        MixerParamKind::Pan => {
+            let lower = cleaned.to_lowercase();
+            if matches!(lower.as_str(), "c" | "center" | "centre") {
+                return Some(0.5);
+            }
+            let parse_amount = |text: &str| -> Option<f64> {
+                let value: f64 = text.trim().trim_end_matches('%').trim().parse().ok()?;
+                value.is_finite().then_some(value)
+            };
+            let pan = if let Some(rest) = lower.strip_prefix('l') {
+                -(parse_amount(rest)? / 100.0)
+            } else if let Some(rest) = lower.strip_prefix('r') {
+                parse_amount(rest)? / 100.0
+            } else {
+                parse_amount(&lower)? / 100.0
+            };
+            Some((((pan.clamp(-1.0, 1.0) + 1.0) * 0.5) as f32).clamp(0.0, 1.0))
+        }
+        MixerParamKind::Mute | MixerParamKind::Solo => match cleaned.to_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" | "oui" | "o" => Some(1.0),
+            "off" | "false" | "0" | "no" | "non" | "n" => Some(0.0),
+            _ => None,
+        },
+    }
+}
+
 fn mixer_fader_hit_rect_canvas(node_rect: Rect, lane: usize) -> Rect {
     let cx = node_rect.min.x + mixer_lane_center(lane) - 9.0;
     Rect::from_min_max(
@@ -4075,8 +4174,10 @@ fn build_layouts(canvas: &CanvasState, graph: &GraphInfo) -> Vec<NodeLayout> {
                 output_toggle,
                 collapsed,
                 collapse_toggle,
-                modulation_target: matches!(node.kind, NodeKind::Plugin | NodeKind::Module)
-                    && !node.parameters.is_empty(),
+                modulation_target: matches!(
+                    node.kind,
+                    NodeKind::Plugin | NodeKind::Module | NodeKind::Mixer
+                ) && !node.parameters.is_empty(),
                 modulation_source: if node.kind == NodeKind::Module
                     && node.module_kind.is_some_and(ModuleKind::is_modulator)
                 {
@@ -5143,6 +5244,17 @@ fn hit_test_with_modulation(
                             solo,
                         };
                     }
+                }
+                let gain_rect = rect_to_screen(
+                    origin,
+                    view,
+                    mixer_gain_readout_rect_canvas(layout.rect, lane),
+                );
+                if gain_rect.contains(pointer) {
+                    return Hit::MixerGain {
+                        node: layout.id,
+                        lane,
+                    };
                 }
                 let fader_rect =
                     rect_to_screen(origin, view, mixer_fader_hit_rect_canvas(layout.rect, lane));
@@ -8816,6 +8928,29 @@ fn sync_module_host_param(
     setter.begin_set_parameter(host_param);
     setter.set_parameter_normalized(host_param, value);
     setter.end_set_parameter(host_param);
+}
+
+/// Keeps a mixer lane parameter's bound generic host parameter in sync with a UI edit.
+fn sync_mixer_host_param(
+    graph: &GraphInfo,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+    node_id: NodeId,
+    lane: usize,
+    kind: MixerParamKind,
+    settings: host_core::graph::MixerLaneSettings,
+) {
+    let Some((params, setter)) = host_sync else {
+        return;
+    };
+    let value = mixer_parameter_from_settings(settings, kind);
+    sync_module_host_param(
+        graph,
+        params,
+        setter,
+        node_id,
+        mixer_parameter_id(lane, kind),
+        value,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14828,6 +14963,8 @@ fn handle_canvas_input(
     capture_error: &mut Option<String>,
     overlay_rects: &[Rect],
     modal_open: bool,
+    module_value_edit: &mut Option<ModuleValueEditState>,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
 ) {
     let origin = canvas_rect.min;
     let pointer_screen = ui.input(|input| input.pointer.latest_pos());
@@ -14909,6 +15046,7 @@ fn handle_canvas_input(
         primary_released,
         primary_down,
         primary_double_clicked,
+        primary_triple_clicked,
         secondary_clicked,
     ) = ui.input(|input| {
         (
@@ -14916,9 +15054,13 @@ fn handle_canvas_input(
             input.pointer.button_released(PointerButton::Primary),
             input.pointer.button_down(PointerButton::Primary),
             input.pointer.button_double_clicked(PointerButton::Primary),
+            input.pointer.button_triple_clicked(PointerButton::Primary),
             input.pointer.button_clicked(PointerButton::Secondary),
         )
     });
+    // A rapid third click right after a double click is counted as a triple click by egui;
+    // treat it like a double click so a quick repeated reset still works.
+    let primary_double_clicked = primary_double_clicked || primary_triple_clicked;
 
     if !middle_active {
         let view = CanvasView {
@@ -14929,12 +15071,13 @@ fn handle_canvas_input(
         let modulation_cables =
             build_modulation_cables(canvas, graph, canvas_rect, origin, view, layouts);
 
-        // Double-click on a plugin node opens the real plugin window (interactive drags are
-        // cancelled first so the node does not stay in a half-dragged state).
+        // Double-click on a mixer fader resets its gain to 0 dB; double-click on a plugin node
+        // opens the real plugin window (interactive drags are cancelled first so the node does
+        // not stay in a half-dragged state).
         let mut handled_press = false;
         if primary_double_clicked && !over_overlay {
             if let Some(pointer) = pointer_screen.filter(|p| canvas_rect.contains(*p)) {
-                if let Hit::Node(node_id) = hit_test_with_modulation(
+                let hit = hit_test_with_modulation(
                     pointer,
                     origin,
                     view,
@@ -14942,32 +15085,68 @@ fn handle_canvas_input(
                     &ports,
                     &graph.connections,
                     &modulation_cables,
-                ) {
-                    if !matches!(canvas.drag, Drag::None) {
-                        cancel_drag(canvas, graph);
-                    }
-                    canvas.drag = Drag::None;
-                    canvas.selected_node = Some(node_id);
-                    canvas.selected_connection = None;
-                    if let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) {
-                        if node.kind == NodeKind::Plugin {
-                            if let Some(editor) = &node.editor {
-                                match editor.open() {
-                                    Ok(()) => {
-                                        *editor_error = None;
-                                        *capture_error = None;
-                                    }
-                                    Err(error) => *editor_error = Some(error.to_string()),
-                                }
-                            } else {
-                                *local_error = Some((
-                                    tr("This plugin has no editor.", "Ce plugin n'expose pas d'interface.").to_string(),
-                                    Instant::now(),
-                                ));
+                );
+                match hit {
+                    Hit::MixerFader { node, lane } => {
+                        if let Some(control) = graph
+                            .nodes
+                            .iter()
+                            .find(|entry| entry.id == node)
+                            .and_then(|entry| entry.mixer.as_ref())
+                        {
+                            if !matches!(canvas.drag, Drag::None) {
+                                cancel_drag(canvas, graph);
                             }
+                            canvas.drag = Drag::None;
+                            let mut settings = control.lane(lane);
+                            settings.gain = 1.0; // 0 dB
+                            control.set_lane(lane, settings);
+                            sync_mixer_host_param(
+                                graph,
+                                host_sync,
+                                node,
+                                lane,
+                                MixerParamKind::Gain,
+                                settings,
+                            );
+                            shared.request_set_mixer_lane(node, lane, settings);
+                            canvas.pending_param_touch = Some((
+                                node,
+                                mixer_parameter_id(lane, MixerParamKind::Gain),
+                            ));
+                            canvas.selected_node = Some(node);
+                            canvas.selected_connection = None;
+                            handled_press = true;
                         }
                     }
-                    handled_press = true;
+                    Hit::Node(node_id) => {
+                        if !matches!(canvas.drag, Drag::None) {
+                            cancel_drag(canvas, graph);
+                        }
+                        canvas.drag = Drag::None;
+                        canvas.selected_node = Some(node_id);
+                        canvas.selected_connection = None;
+                        if let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) {
+                            if node.kind == NodeKind::Plugin {
+                                if let Some(editor) = &node.editor {
+                                    match editor.open() {
+                                        Ok(()) => {
+                                            *editor_error = None;
+                                            *capture_error = None;
+                                        }
+                                        Err(error) => *editor_error = Some(error.to_string()),
+                                    }
+                                } else {
+                                    *local_error = Some((
+                                        tr("This plugin has no editor.", "Ce plugin n'expose pas d'interface.").to_string(),
+                                        Instant::now(),
+                                    ));
+                                }
+                            }
+                        }
+                        handled_press = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -15012,10 +15191,44 @@ fn handle_canvas_input(
                         canvas.selected_connection = None;
                         canvas.drag = Drag::None;
                     }
+                    Hit::MixerGain { node, lane } => {
+                        canvas.selected_node = Some(node);
+                        canvas.selected_connection = None;
+                        canvas.drag = Drag::None;
+                        let gain_id = mixer_parameter_id(lane, MixerParamKind::Gain);
+                        let already_editing = module_value_edit
+                            .as_ref()
+                            .is_some_and(|edit| edit.node == node && edit.parameter == gain_id);
+                        if !already_editing {
+                            if let Some(settings) = mixer_lane_settings(graph, node, lane) {
+                                let normalized = mixer_parameter_from_settings(
+                                    settings,
+                                    MixerParamKind::Gain,
+                                );
+                                *module_value_edit = Some(ModuleValueEditState {
+                                    node,
+                                    parameter: gain_id,
+                                    text: mixer_parameter_display_text(
+                                        MixerParamKind::Gain,
+                                        normalized,
+                                    ),
+                                    request_focus: true,
+                                    select_all: true,
+                                    dirty: false,
+                                });
+                            }
+                        }
+                    }
                     Hit::MixerFader { node, lane } => {
                         canvas.selected_node = Some(node);
                         canvas.selected_connection = None;
-                        if let Some(settings) = mixer_lane_settings(graph, node, lane) {
+                        let gain_id = mixer_parameter_id(lane, MixerParamKind::Gain);
+                        let editing_gain = module_value_edit
+                            .as_ref()
+                            .is_some_and(|edit| edit.node == node && edit.parameter == gain_id);
+                        if editing_gain {
+                            canvas.drag = Drag::None;
+                        } else if let Some(settings) = mixer_lane_settings(graph, node, lane) {
                             canvas.drag = Drag::Fader {
                                 node,
                                 lane,
@@ -15031,10 +15244,20 @@ fn handle_canvas_input(
                                     .and_then(|entry| entry.mixer.as_ref()),
                             ) {
                                 apply_fader_pointer(control, lane, node_rect, origin, view, pointer);
-                                if (control.lane(lane).gain - settings.gain).abs() > 1e-4 {
+                                let updated = control.lane(lane);
+                                if (updated.gain - settings.gain).abs() > 1e-4 {
                                     if let Drag::Fader { moved, .. } = &mut canvas.drag {
                                         *moved = true;
                                     }
+                                    sync_mixer_host_param(
+                                        graph,
+                                        host_sync,
+                                        node,
+                                        lane,
+                                        MixerParamKind::Gain,
+                                        updated,
+                                    );
+                                    canvas.pending_param_touch = Some((node, gain_id));
                                 }
                             }
                         }
@@ -15043,6 +15266,16 @@ fn handle_canvas_input(
                         canvas.selected_node = Some(node);
                         canvas.selected_connection = None;
                         toggle_mixer_button(graph, shared, node, lane, solo);
+                        let kind = if solo {
+                            MixerParamKind::Solo
+                        } else {
+                            MixerParamKind::Mute
+                        };
+                        if let Some(settings) = mixer_lane_settings(graph, node, lane) {
+                            sync_mixer_host_param(graph, host_sync, node, lane, kind, settings);
+                            canvas.pending_param_touch =
+                                Some((node, mixer_parameter_id(lane, kind)));
+                        }
                         canvas.drag = Drag::None;
                     }
                     Hit::Node(node) => {
@@ -15154,7 +15387,21 @@ fn handle_canvas_input(
                             .find(|entry| entry.id == *node)
                             .and_then(|entry| entry.mixer.as_ref()),
                     ) {
+                        let before = control.lane(*lane);
                         apply_fader_pointer(control, *lane, node_rect, origin, view, pointer);
+                        let updated = control.lane(*lane);
+                        if (updated.gain - before.gain).abs() > 1e-5 {
+                            sync_mixer_host_param(
+                                graph,
+                                host_sync,
+                                *node,
+                                *lane,
+                                MixerParamKind::Gain,
+                                updated,
+                            );
+                            canvas.pending_param_touch =
+                                Some((*node, mixer_parameter_id(*lane, MixerParamKind::Gain)));
+                        }
                         *moved = true;
                     }
                 }
@@ -16296,7 +16543,13 @@ fn draw_canvas_inner(
         &mut state.capture_error,
         &overlay_rects,
         modal_open,
+        &mut state.module_value_edit,
+        host_sync,
     );
+    if let Some((node_id, parameter)) = state.canvas.pending_param_touch.take() {
+        record_touched_parameter(state, node_id, parameter);
+        learn_touch_parameter(state, shared, graph, node_id, parameter);
+    }
     // A collapsed module hides its controls: drop any stale inline value editor on it.
     if state
         .module_value_edit
@@ -16679,31 +16932,175 @@ fn draw_canvas_inner(
                 continue;
             };
             for lane in 0..control.lane_count() {
+                let gain_id = mixer_parameter_id(lane, MixerParamKind::Gain);
+                let pan_id = mixer_parameter_id(lane, MixerParamKind::Pan);
+                let gain_editing = module_value_edit_matches(state, node.id, gain_id);
+                let pan_editing = module_value_edit_matches(state, node.id, pan_id);
                 let mut settings = control.lane(lane);
-                let mut pan = settings.pan;
+                let color = LANE_COLORS[lane % LANE_COLORS.len()];
+
+                // Gain readout inline keyboard editor (single click on the readout opens it).
+                if gain_editing {
+                    let gain_rect = rect_to_screen(
+                        origin,
+                        view,
+                        mixer_gain_readout_rect_canvas(layout.rect, lane),
+                    );
+                    widgets_ui
+                        .painter()
+                        .rect_filled(gain_rect, 2.0, CARD_BG);
+                    let result = draw_value_editor_with_parser(
+                        &mut widgets_ui,
+                        gain_rect,
+                        &mut state.module_value_edit,
+                        node.id,
+                        gain_id,
+                        module_value_edit_field_id(node.id, gain_id),
+                        view.zoom,
+                        |input| parse_mixer_parameter_input(MixerParamKind::Gain, input),
+                    );
+                    let committed = match result {
+                        ModuleValueEditResult::Commit(value) => Some(value),
+                        ModuleValueEditResult::ResetDefault => {
+                            Some(mixer_parameter_default_normalized(MixerParamKind::Gain))
+                        }
+                        ModuleValueEditResult::Cancel
+                        | ModuleValueEditResult::StillEditing => None,
+                    };
+                    if let Some(value) = committed {
+                        let mut updated = control.lane(lane);
+                        mixer_parameter_apply(&mut updated, MixerParamKind::Gain, value);
+                        control.set_lane(lane, updated);
+                        sync_mixer_host_param(
+                            graph,
+                            host_sync,
+                            node.id,
+                            lane,
+                            MixerParamKind::Gain,
+                            updated,
+                        );
+                        shared.request_set_mixer_lane(node.id, lane, updated);
+                        record_touched_parameter(state, node.id, gain_id);
+                        learn_touch_parameter(state, shared, graph, node.id, gain_id);
+                    }
+                }
+
+                // Pan knob: painted manually while its inline editor is open, otherwise a real
+                // RotaryKnob widget (drag, Shift fine, click to type, double-click to center).
                 let knob_center =
                     to_screen(origin, view, mixer_knob_center_canvas(layout.rect, lane));
                 let knob_size = (30.0 * view.zoom).clamp(14.0, 44.0);
                 let knob_rect = Rect::from_center_size(knob_center, Vec2::splat(knob_size));
-                let color = LANE_COLORS[lane % LANE_COLORS.len()];
-                let response = widgets_ui.put(
-                    knob_rect,
-                    RotaryKnob::new(&mut pan, -1.0..=1.0)
-                        .color(color)
-                        .size(knob_size),
-                );
-                if pointer_over_overlay {
-                    continue;
-                }
-                if response.hovered() || response.dragged() {
-                    state.hover_value = Some(((pan + 1.0) * 0.5).clamp(0.0, 1.0));
-                }
-                if response.changed() {
-                    settings.pan = pan.clamp(-1.0, 1.0);
-                    control.set_lane(lane, settings);
-                }
-                if response.drag_stopped() || (response.changed() && !response.dragged()) {
-                    shared.request_set_mixer_lane(node.id, lane, control.lane(lane));
+                if pan_editing {
+                    let normalized = ((settings.pan + 1.0) * 0.5).clamp(0.0, 1.0);
+                    paint_rotary_knob(
+                        widgets_ui.painter(),
+                        knob_center,
+                        knob_size * 0.5 - 1.0,
+                        normalized,
+                        color,
+                        false,
+                        true,
+                    );
+                    let editor_rect = Rect::from_center_size(
+                        knob_center,
+                        vec2(
+                            (knob_size * 1.9).max(44.0 * view.zoom),
+                            (knob_size * 0.62).max(18.0 * view.zoom),
+                        ),
+                    );
+                    widgets_ui
+                        .painter()
+                        .rect_filled(editor_rect, 2.0, CARD_BG);
+                    let result = draw_value_editor_with_parser(
+                        &mut widgets_ui,
+                        editor_rect,
+                        &mut state.module_value_edit,
+                        node.id,
+                        pan_id,
+                        module_value_edit_field_id(node.id, pan_id),
+                        view.zoom,
+                        |input| parse_mixer_parameter_input(MixerParamKind::Pan, input),
+                    );
+                    let committed = match result {
+                        ModuleValueEditResult::Commit(value) => Some(value),
+                        ModuleValueEditResult::ResetDefault => {
+                            Some(mixer_parameter_default_normalized(MixerParamKind::Pan))
+                        }
+                        ModuleValueEditResult::Cancel
+                        | ModuleValueEditResult::StillEditing => None,
+                    };
+                    if let Some(value) = committed {
+                        let mut updated = control.lane(lane);
+                        mixer_parameter_apply(&mut updated, MixerParamKind::Pan, value);
+                        control.set_lane(lane, updated);
+                        sync_mixer_host_param(
+                            graph,
+                            host_sync,
+                            node.id,
+                            lane,
+                            MixerParamKind::Pan,
+                            updated,
+                        );
+                        shared.request_set_mixer_lane(node.id, lane, updated);
+                        record_touched_parameter(state, node.id, pan_id);
+                        learn_touch_parameter(state, shared, graph, node.id, pan_id);
+                    }
+                } else {
+                    let mut pan = settings.pan;
+                    let response = widgets_ui.put(
+                        knob_rect,
+                        RotaryKnob::new(&mut pan, -1.0..=1.0)
+                            .color(color)
+                            .size(knob_size),
+                    );
+                    if !pointer_over_overlay {
+                        if response.hovered() || response.dragged() {
+                            state.hover_value = Some(((pan + 1.0) * 0.5).clamp(0.0, 1.0));
+                        }
+                        if response.double_clicked() {
+                            settings.pan = 0.0;
+                            control.set_lane(lane, settings);
+                            sync_mixer_host_param(
+                                graph,
+                                host_sync,
+                                node.id,
+                                lane,
+                                MixerParamKind::Pan,
+                                settings,
+                            );
+                            shared.request_set_mixer_lane(node.id, lane, settings);
+                            record_touched_parameter(state, node.id, pan_id);
+                            learn_touch_parameter(state, shared, graph, node.id, pan_id);
+                        } else if response.changed() {
+                            settings.pan = pan.clamp(-1.0, 1.0);
+                            control.set_lane(lane, settings);
+                            sync_mixer_host_param(
+                                graph,
+                                host_sync,
+                                node.id,
+                                lane,
+                                MixerParamKind::Pan,
+                                settings,
+                            );
+                            record_touched_parameter(state, node.id, pan_id);
+                            learn_touch_parameter(state, shared, graph, node.id, pan_id);
+                            if response.drag_stopped() || !response.dragged() {
+                                shared.request_set_mixer_lane(node.id, lane, settings);
+                            }
+                        } else if response.clicked() {
+                            let normalized = mixer_parameter_from_settings(
+                                settings,
+                                MixerParamKind::Pan,
+                            );
+                            start_module_value_edit(
+                                state,
+                                node.id,
+                                pan_id,
+                                mixer_parameter_display_text(MixerParamKind::Pan, normalized),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -17809,7 +18206,10 @@ fn build_param_browser_rows<'a>(
         let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) else {
             continue;
         };
-        if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module) {
+        if !matches!(
+            node.kind,
+            NodeKind::Plugin | NodeKind::Module | NodeKind::Mixer
+        ) {
             continue;
         }
         let Some(param) = node.parameters.iter().find(|param| param.id == parameter) else {
@@ -17832,8 +18232,10 @@ fn build_param_browser_rows<'a>(
         }
     }
     for node in &graph.nodes {
-        if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module)
-            || node.parameters.is_empty()
+        if !matches!(
+            node.kind,
+            NodeKind::Plugin | NodeKind::Module | NodeKind::Mixer
+        ) || node.parameters.is_empty()
         {
             continue;
         }
@@ -18018,6 +18420,20 @@ fn commit_browser_parameter_value(
         }
         shared.request_set_module_parameter(node.id, param.id, value);
         if touch {
+            touch_browser_parameter(graph, shared, node.id, param.id, state);
+        }
+    } else if let Some((control, lane, kind)) = node.mixer.as_deref().and_then(|control| {
+        mixer_parameter_lane_kind(param.id).map(|(lane, kind)| (control, lane, kind))
+    }) {
+        let mut settings = control.lane(lane);
+        mixer_parameter_apply(&mut settings, kind, value);
+        control.set_lane(lane, settings);
+        if let Some((params, setter)) = host_sync {
+            sync_module_host_param(graph, params, setter, node.id, param.id, value);
+        }
+        if touch {
+            // Persist/undo once per edit/drag release (SetMixerLane records an undo step).
+            shared.request_set_mixer_lane(node.id, lane, settings);
             touch_browser_parameter(graph, shared, node.id, param.id, state);
         }
     } else if let Some(handle) = param.plugin_params.as_ref() {
@@ -18265,7 +18681,10 @@ fn draw_param_browser_panel(
     {
         state.param_browser_value_edit = None;
     }
-    if !matches!(selected_node.kind, NodeKind::Plugin | NodeKind::Module) {
+    if !matches!(
+        selected_node.kind,
+        NodeKind::Plugin | NodeKind::Module | NodeKind::Mixer
+    ) {
         panel.add_space(4.0);
         panel.label(
             egui::RichText::new(tr("The selected node exposes no parameters.", "Le nœud sélectionné n'expose pas de paramètres."))
@@ -18571,8 +18990,14 @@ fn draw_param_browser_panel(
                             0.0
                         };
                         let module_kind = node.module_kind.filter(|_| node.module.is_some());
+                        let mixer_target = node.mixer.as_deref().and_then(|control| {
+                            mixer_parameter_lane_kind(param.id)
+                                .map(|(lane, kind)| (control, lane, kind))
+                        });
                         let current = if let Some(control) = node.module.as_deref() {
                             control.parameter(param.id)
+                        } else if let Some((control, lane, kind)) = mixer_target {
+                            mixer_parameter_from_settings(control.lane(lane), kind)
                         } else if let Some(handle) = param.plugin_params.as_ref() {
                             handle.value(param.id).unwrap_or(default_value)
                         } else {
@@ -18580,12 +19005,16 @@ fn draw_param_browser_panel(
                         };
                         let descriptor = module_kind
                             .and_then(|kind| module_parameter_descriptor(kind, param.id));
-                        let value_text = descriptor
-                            .map(|descriptor| descriptor.display(current))
-                            .filter(|text| !text.is_empty())
-                            .unwrap_or_else(|| {
-                                format!("{:.0} %", current.clamp(0.0, 1.0) * 100.0)
-                            });
+                        let value_text = if let Some((_, _, kind)) = mixer_target {
+                            mixer_parameter_display_text(kind, current)
+                        } else {
+                            descriptor
+                                .map(|descriptor| descriptor.display(current))
+                                .filter(|text| !text.is_empty())
+                                .unwrap_or_else(|| {
+                                    format!("{:.0} %", current.clamp(0.0, 1.0) * 100.0)
+                                })
+                        };
                         let editing = param_browser_value_edit_matches(state, node.id, param.id);
                         if last_touched {
                             ui.painter().rect_filled(row_rect, 0.0, LAST_TOUCHED_BG);
@@ -18683,9 +19112,15 @@ fn draw_param_browser_panel(
                         );
                         if editing {
                             let parse_input = |input: &str| -> Option<f32> {
-                                match descriptor {
-                                    Some(descriptor) => parse_module_value_input(descriptor, input),
-                                    None => parse_normalized_percent_input(input),
+                                if let Some((_, _, kind)) = mixer_target {
+                                    parse_mixer_parameter_input(kind, input)
+                                } else {
+                                    match descriptor {
+                                        Some(descriptor) => {
+                                            parse_module_value_input(descriptor, input)
+                                        }
+                                        None => parse_normalized_percent_input(input),
+                                    }
                                 }
                             };
                             match draw_param_browser_value_editor(
@@ -18739,12 +19174,15 @@ fn draw_param_browser_panel(
                                     slider_result.drag_stopped,
                                 );
                             } else if slider_result.drag_stopped {
-                                touch_browser_parameter(
+                                commit_browser_parameter_value(
                                     graph,
                                     shared,
-                                    node.id,
-                                    param.id,
+                                    node,
+                                    param,
                                     state,
+                                    host_sync,
+                                    current,
+                                    true,
                                 );
                             } else if slider_result.double_clicked {
                                 commit_browser_parameter_value(
@@ -19553,7 +19991,10 @@ fn default_assignment_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, Para
         .iter()
         .find(|source| macro_assignment_count(graph, source.id) < MAX_ASSIGNMENTS_PER_MACRO)?;
     let node = graph.nodes.iter().find(|node| {
-        matches!(node.kind, NodeKind::Plugin | NodeKind::Module) && !node.parameters.is_empty()
+        matches!(
+            node.kind,
+            NodeKind::Plugin | NodeKind::Module | NodeKind::Mixer
+        ) && !node.parameters.is_empty()
     })?;
     Some((source.id, node.id, UNSET_TARGET_PARAMETER))
 }
@@ -19575,7 +20016,10 @@ enum MacroMatrixAction {
 /// parameter is left unset (no default value) for the user to choose.
 fn default_midi_cc_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId)> {
     let node = graph.nodes.iter().find(|node| {
-        matches!(node.kind, NodeKind::Plugin | NodeKind::Module) && !node.parameters.is_empty()
+        matches!(
+            node.kind,
+            NodeKind::Plugin | NodeKind::Module | NodeKind::Mixer
+        ) && !node.parameters.is_empty()
     })?;
     let mut controllers: Vec<u8> = (0..MIDI_CC_COUNT as u8).collect();
     controllers.sort_by_key(|controller| match *controller {
@@ -19597,7 +20041,10 @@ fn default_midi_cc_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId
 /// the user to choose.
 fn default_aftertouch_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId)> {
     let node = graph.nodes.iter().find(|node| {
-        matches!(node.kind, NodeKind::Plugin | NodeKind::Module) && !node.parameters.is_empty()
+        matches!(
+            node.kind,
+            NodeKind::Plugin | NodeKind::Module | NodeKind::Mixer
+        ) && !node.parameters.is_empty()
     })?;
     [false, true].into_iter().find_map(|poly| {
         let source = aftertouch_source_id(poly);
@@ -20100,7 +20547,9 @@ fn draw_macro_matrix(
                                         for node in &graph.nodes {
                                             if !matches!(
                                                 node.kind,
-                                                NodeKind::Plugin | NodeKind::Module
+                                                NodeKind::Plugin
+                                                    | NodeKind::Module
+                                                    | NodeKind::Mixer
                                             ) || node.parameters.is_empty()
                                             {
                                                 continue;
@@ -26983,6 +27432,171 @@ mod tests {
             });
         }
         assert!(footer_top >= 419.5);
+        drop(slot);
+    }
+
+
+    #[test]
+    fn mixer_parameter_input_parser_accepts_db_pan_and_toggles() {
+        assert!((parse_mixer_parameter_input(MixerParamKind::Gain, "0").unwrap() - 0.5).abs() < 1e-6);
+        let minus_six = 10f32.powf(-6.0 / 20.0) / MIXER_GAIN_MAX;
+        assert!(
+            (parse_mixer_parameter_input(MixerParamKind::Gain, "-6 dB").unwrap() - minus_six).abs()
+                < 1e-5
+        );
+        assert_eq!(
+            parse_mixer_parameter_input(MixerParamKind::Gain, "-inf"),
+            Some(0.0)
+        );
+        assert!((parse_mixer_parameter_input(MixerParamKind::Pan, "C").unwrap() - 0.5).abs() < 1e-6);
+        assert!((parse_mixer_parameter_input(MixerParamKind::Pan, "L 50").unwrap() - 0.25).abs() < 1e-6);
+        assert!((parse_mixer_parameter_input(MixerParamKind::Pan, "R 25").unwrap() - 0.625).abs() < 1e-6);
+        assert_eq!(parse_mixer_parameter_input(MixerParamKind::Mute, "on"), Some(1.0));
+        assert_eq!(parse_mixer_parameter_input(MixerParamKind::Solo, "off"), Some(0.0));
+        assert!(parse_mixer_parameter_input(MixerParamKind::Gain, "abc").is_none());
+        assert_eq!(mixer_parameter_display_text(MixerParamKind::Gain, 0.5), "0.0 dB");
+        assert_eq!(mixer_parameter_display_text(MixerParamKind::Pan, 0.5), "C");
+    }
+
+    #[test]
+    fn mixer_fader_supports_keyboard_entry_and_double_click_zero_db() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let control = Arc::new(host_core::graph::MixerControl::new(1));
+        control.set_lane(
+            0,
+            host_core::graph::MixerLaneSettings {
+                gain: 0.5,
+                ..Default::default()
+            },
+        );
+        let status = SlotStatus {
+            graph: Some(GraphInfo {
+                title: "Test".to_string(),
+                generation: 1,
+                latency_samples: 0,
+                nodes: vec![NodeStatus {
+                    id: 4,
+                    name: "Mixeur 1".to_string(),
+                    kind: NodeKind::Mixer,
+                    audio_inputs: vec![2],
+                    audio_outputs: vec![2],
+                    audio_input_names: Vec::new(),
+                    audio_output_names: Vec::new(),
+                    midi_inputs: 0,
+                    midi_outputs: 0,
+                    plugin_format: None,
+                    plugin_id: None,
+                    plugin_path: None,
+                    editor: None,
+                    mixer: Some(Arc::clone(&control)),
+                    parameters: Arc::new(Vec::new()),
+                    position: (40.0, 30.0),
+                    missing: false,
+                    bypass: false,
+                    latency_samples: 0,
+                    module_kind: None,
+                    module: None,
+                }],
+                connections: Vec::new(),
+                connection_gains: HashMap::new(),
+                connection_midi_filters: HashMap::new(),
+                sample_rate: 48_000.0,
+                params: Vec::new(),
+                macros: Vec::new(),
+                macro_assignments: Vec::new(),
+                midi_cc: Arc::new(MidiCcState::new()),
+                aftertouch: Arc::new(AftertouchState::new()),
+            }),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut time = 0.0_f64;
+        let mut frame = |state: &mut UiState, events: Vec<egui::Event>| {
+            time += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        draw_canvas(ui, state, &shared, &status, vec2(900.0, 420.0));
+                    });
+            });
+        };
+        let gain_id = mixer_parameter_id(0, MixerParamKind::Gain);
+        frame(&mut state, Vec::new());
+        frame(&mut state, Vec::new());
+
+        // Click the gain readout (above the fader) to open the inline keyboard editor.
+        let readout = pos2(85.0, 74.0);
+        frame(&mut state, vec![egui::Event::PointerMoved(readout)]);
+        frame(
+            &mut state,
+            vec![pointer_button_event(readout, PointerButton::Primary, true)],
+        );
+        frame(
+            &mut state,
+            vec![pointer_button_event(readout, PointerButton::Primary, false)],
+        );
+        assert!(
+            module_value_edit_matches(&state, 4, gain_id),
+            "clicking the gain readout must open the keyboard editor"
+        );
+        frame(&mut state, Vec::new());
+        frame(&mut state, vec![egui::Event::Text("-6".to_string())]);
+        frame(
+            &mut state,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let expected = 10f32.powf(-6.0 / 20.0);
+        assert!(
+            (control.lane(0).gain - expected).abs() < 1e-4,
+            "typing -6 should set the mixer gain to -6 dB ({}), got {}",
+            expected,
+            control.lane(0).gain
+        );
+        assert!(state.module_value_edit.is_none());
+
+        // Let egui's double-click delay expire after the readout click/typing before the next
+        // click sequence starts.
+        for _ in 0..20 {
+            frame(&mut state, Vec::new());
+        }
+        // Double-clicking the fader resets the gain to 0 dB (linear 1.0).
+        let fader = pos2(85.0, 120.0);
+        for _ in 0..2 {
+            frame(&mut state, vec![egui::Event::PointerMoved(fader)]);
+            frame(
+                &mut state,
+                vec![pointer_button_event(fader, PointerButton::Primary, true)],
+            );
+            frame(
+                &mut state,
+                vec![pointer_button_event(fader, PointerButton::Primary, false)],
+            );
+        }
+        assert!(
+            (control.lane(0).gain - 1.0).abs() < 1e-4,
+            "double-clicking the fader must reset the gain to 0 dB, got {}",
+            control.lane(0).gain
+        );
+        slot.deactivate();
         drop(slot);
     }
 

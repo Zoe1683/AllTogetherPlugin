@@ -229,6 +229,162 @@ pub struct ModuleHostBinding {
     pub host_owned: bool,
 }
 
+/// Maximum number of mixer lanes whose controls are exposed as parameters/macro targets.
+pub const MIXER_PARAMETER_MAX_LANES: usize = 8;
+/// Number of exposed parameters per mixer lane (Gain, Pan, Mute, Solo).
+pub const MIXER_PARAMETERS_PER_LANE: u32 = 4;
+/// Linear gain at the top of a mixer gain parameter (`1.0` = 0 dB, `2.0` = +6 dB).
+pub const MIXER_GAIN_MAX: f32 = 2.0;
+
+/// Kind of one exposed mixer lane parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MixerParamKind {
+    Gain,
+    Pan,
+    Mute,
+    Solo,
+}
+
+impl MixerParamKind {
+    pub const ALL: [Self; 4] = [Self::Gain, Self::Pan, Self::Mute, Self::Solo];
+
+    pub const fn index(self) -> u32 {
+        match self {
+            Self::Gain => 0,
+            Self::Pan => 1,
+            Self::Mute => 2,
+            Self::Solo => 3,
+        }
+    }
+
+    pub const fn from_index(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Gain),
+            1 => Some(Self::Pan),
+            2 => Some(Self::Mute),
+            3 => Some(Self::Solo),
+            _ => None,
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Gain => "gain",
+            Self::Pan => "pan",
+            Self::Mute => "mute",
+            Self::Solo => "solo",
+        }
+    }
+}
+
+/// Stable parameter id of a mixer lane control (`1..=32` for 8 lanes x 4 parameters). Mixer
+/// parameters are exposed in the parameter browser/macro matrix and generic host slots like
+/// built-in module parameters.
+pub fn mixer_parameter_id(lane: usize, kind: MixerParamKind) -> ParamId {
+    (lane as u32) * MIXER_PARAMETERS_PER_LANE + kind.index() + 1
+}
+
+/// Decodes a mixer parameter id back to `(lane, kind)`, or `None` for non-mixer ids.
+pub fn mixer_parameter_lane_kind(id: ParamId) -> Option<(usize, MixerParamKind)> {
+    let zero_based = id.checked_sub(1)?;
+    let kind = MixerParamKind::from_index(zero_based % MIXER_PARAMETERS_PER_LANE)?;
+    let lane = (zero_based / MIXER_PARAMETERS_PER_LANE) as usize;
+    (lane < MIXER_PARAMETER_MAX_LANES).then_some((lane, kind))
+}
+
+/// Default normalized value of a mixer lane parameter (gain 0 dB = 0.5, pan center = 0.5,
+/// mute/solo off = 0.0).
+pub fn mixer_parameter_default_normalized(kind: MixerParamKind) -> f32 {
+    match kind {
+        MixerParamKind::Gain | MixerParamKind::Pan => 0.5,
+        MixerParamKind::Mute | MixerParamKind::Solo => 0.0,
+    }
+}
+
+/// Normalized `0..=1` value of a mixer lane parameter from its current settings.
+pub fn mixer_parameter_from_settings(settings: MixerLaneSettings, kind: MixerParamKind) -> f32 {
+    let settings = settings.sanitized();
+    match kind {
+        MixerParamKind::Gain => (settings.gain / MIXER_GAIN_MAX).clamp(0.0, 1.0),
+        MixerParamKind::Pan => ((settings.pan + 1.0) * 0.5).clamp(0.0, 1.0),
+        MixerParamKind::Mute => f32::from(settings.mute),
+        MixerParamKind::Solo => f32::from(settings.solo),
+    }
+}
+
+/// Applies a normalized `0..=1` value to one mixer lane parameter.
+pub fn mixer_parameter_apply(
+    settings: &mut MixerLaneSettings,
+    kind: MixerParamKind,
+    normalized: f32,
+) {
+    let normalized = if normalized.is_finite() {
+        normalized.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    match kind {
+        MixerParamKind::Gain => settings.gain = normalized * MIXER_GAIN_MAX,
+        MixerParamKind::Pan => settings.pan = normalized * 2.0 - 1.0,
+        MixerParamKind::Mute => settings.mute = normalized >= 0.5,
+        MixerParamKind::Solo => settings.solo = normalized >= 0.5,
+    }
+}
+
+/// Human-readable value of a mixer parameter (used for generic host parameter displays and
+/// tests; the UI formats localized versions itself).
+pub fn mixer_parameter_display(kind: MixerParamKind, normalized: f32) -> String {
+    let normalized = if normalized.is_finite() {
+        normalized.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    match kind {
+        MixerParamKind::Gain => {
+            let gain = normalized * MIXER_GAIN_MAX;
+            if gain <= 0.0001 {
+                "-inf dB".to_string()
+            } else {
+                let db = 20.0 * gain.log10();
+                if db.abs() < 0.05 {
+                    "0.0 dB".to_string()
+                } else if db > 0.0 {
+                    format!("+{db:.1} dB")
+                } else {
+                    format!("{db:.1} dB")
+                }
+            }
+        }
+        MixerParamKind::Pan => {
+            let pan = normalized * 2.0 - 1.0;
+            if pan.abs() < 0.005 {
+                "C".to_string()
+            } else if pan < 0.0 {
+                format!("L {:.0}", -pan * 100.0)
+            } else {
+                format!("R {:.0}", pan * 100.0)
+            }
+        }
+        MixerParamKind::Mute | MixerParamKind::Solo => {
+            if normalized >= 0.5 {
+                "On".to_string()
+            } else {
+                "Off".to_string()
+            }
+        }
+    }
+}
+
+/// Describes how one mixer lane parameter is bound to a generic host parameter slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixerHostBinding {
+    pub lane: usize,
+    pub kind: MixerParamKind,
+    pub host_slot: usize,
+    pub initial_host_value: f32,
+    pub host_owned: bool,
+}
+
 /// Per-lane settings of a mixer node.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MixerLaneSettings {
@@ -1067,6 +1223,30 @@ impl Graph {
         module_host_bindings: &HashMap<NodeId, Vec<ModuleHostBinding>>,
         macro_plan: MacroPlan,
     ) -> Result<CompiledGraph, GraphError> {
+        self.compile_with_modules_and_mixer(
+            max_block_size,
+            sample_rate,
+            processors,
+            modules,
+            module_host_bindings,
+            &HashMap::new(),
+            macro_plan,
+        )
+    }
+
+    /// Same as [`Graph::compile_with_modules`] plus generic host-parameter bindings for mixer
+    /// lane parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_with_modules_and_mixer(
+        &self,
+        max_block_size: usize,
+        sample_rate: f64,
+        processors: &mut HashMap<NodeId, Box<dyn GraphPluginNode>>,
+        modules: &mut HashMap<NodeId, Box<dyn BuiltinModule>>,
+        module_host_bindings: &HashMap<NodeId, Vec<ModuleHostBinding>>,
+        mixer_host_bindings: &HashMap<NodeId, Vec<MixerHostBinding>>,
+        macro_plan: MacroPlan,
+    ) -> Result<CompiledGraph, GraphError> {
         if max_block_size == 0 {
             return Err(GraphError::InvalidBlockSize(max_block_size));
         }
@@ -1315,7 +1495,26 @@ impl Graph {
                     let lanes = control.lane_count();
                     let mut current = vec![[0.0f32; 2]; lanes];
                     control.effective_gains(&mut current);
-                    CompiledKind::Mixer(MixerState { control, current })
+                    let host_bindings = mixer_host_bindings
+                        .get(&node.id)
+                        .map(|bindings| {
+                            bindings
+                                .iter()
+                                .map(|binding| CompiledMixerHostBinding {
+                                    lane: binding.lane,
+                                    kind: binding.kind,
+                                    host_slot: binding.host_slot,
+                                    initial_host_value: binding.initial_host_value,
+                                    host_active: binding.host_owned,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    CompiledKind::Mixer(MixerState {
+                        control,
+                        current,
+                        host_bindings,
+                    })
                 }
                 NodeKind::Plugin => {
                     let processor = processors
@@ -1651,6 +1850,36 @@ struct MixerState {
     control: Arc<MixerControl>,
     /// Per-lane current left/right gains, ramped towards the target over one block.
     current: Vec<[f32; 2]>,
+    /// Generic host-parameter bindings for this mixer's lane parameters.
+    host_bindings: Vec<CompiledMixerHostBinding>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompiledMixerHostBinding {
+    lane: usize,
+    kind: MixerParamKind,
+    host_slot: usize,
+    initial_host_value: f32,
+    host_active: bool,
+}
+
+/// Computes the effective left/right gains of every lane from explicit lane settings (used by
+/// the compiled mixer when host automation or macros override lane parameters).
+fn mixer_effective_gains(settings: &[MixerLaneSettings], out: &mut [[f32; 2]]) {
+    let lanes = settings.len().min(out.len());
+    let mut any_solo = false;
+    for settings in settings.iter().take(lanes) {
+        any_solo |= settings.sanitized().solo;
+    }
+    for (slot, settings) in out.iter_mut().zip(settings.iter()).take(lanes) {
+        let settings = settings.sanitized();
+        let audible = !settings.mute && (!any_solo || settings.solo);
+        *slot = if audible {
+            settings.channel_gains()
+        } else {
+            [0.0, 0.0]
+        };
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2111,8 +2340,39 @@ impl CompiledGraph {
                     if lanes == 0 || lanes > MAX_NODE_PORTS || out_count < MIXER_CHANNELS {
                         return false;
                     }
+                    // Combine the stored lane settings with generic host-parameter overrides
+                    // and macro/modulator assignments for this mixer node.
+                    let macro_context = macros.node_context(node_index);
+                    let mut lane_settings = [MixerLaneSettings::default(); MAX_NODE_PORTS];
+                    for (lane, lane_slot) in
+                        lane_settings.iter_mut().enumerate().take(lanes)
+                    {
+                        let mut settings = state.control.lane(lane);
+                        for binding in state.host_bindings.iter_mut().filter(|b| b.lane == lane) {
+                            let host_value = control_values
+                                .get(binding.host_slot)
+                                .copied()
+                                .unwrap_or(f32::NAN);
+                            if host_value.is_finite()
+                                && (binding.host_active
+                                    || (host_value - binding.initial_host_value).abs() > 1e-6)
+                            {
+                                binding.host_active = true;
+                                mixer_parameter_apply(&mut settings, binding.kind, host_value);
+                            }
+                        }
+                        for kind in MixerParamKind::ALL {
+                            if let Some(value) = resolve_node_parameter(
+                                macro_context,
+                                mixer_parameter_id(lane, kind),
+                            ) {
+                                mixer_parameter_apply(&mut settings, kind, value);
+                            }
+                        }
+                        *lane_slot = settings;
+                    }
                     let mut target = [[0.0f32; 2]; MAX_NODE_PORTS];
-                    state.control.effective_gains(&mut target[..lanes]);
+                    mixer_effective_gains(&lane_settings[..lanes], &mut target[..lanes]);
                     let (out_l_slice, out_r_slice) =
                         output_buffers[out_start..out_start + 2].split_at_mut(1);
                     let out_l = &mut out_l_slice[0][..n];
@@ -2121,7 +2381,11 @@ impl CompiledGraph {
                     out_r.fill(0.0);
                     let inv_n = 1.0f32 / n as f32;
                     let inputs = &input_buffers[in_start..in_start + in_count];
-                    let MixerState { control, current } = &mut *state;
+                    let MixerState {
+                        control,
+                        current,
+                        ..
+                    } = &mut *state;
                     for (lane, current) in current.iter_mut().enumerate() {
                         let lane_start = lane * MIXER_CHANNELS;
                         let (Some(left), Some(right)) = (
@@ -3308,6 +3572,147 @@ mod tests {
             no_output.compile(64, &mut processors).err(),
             Some(GraphError::MissingOutputNode)
         );
+    }
+
+    #[test]
+    fn mixer_parameters_drive_lanes_through_macros_and_host_bindings() {
+        use crate::macros::{MacroAssignment, MacroCurve, MacroDefinition};
+        let control = Arc::new(MixerControl::new(1));
+        control.set_lane(
+            0,
+            MixerLaneSettings {
+                gain: 1.0,
+                pan: 0.0,
+                mute: false,
+                solo: false,
+            },
+        );
+        let mut graph = Graph::new();
+        graph.add_node(GraphNode::input(1, "Entrée")).unwrap();
+        graph.add_node(GraphNode::output(2, "Sortie")).unwrap();
+        graph
+            .add_node(GraphNode::mixer(3, "Mixeur", Arc::clone(&control)))
+            .unwrap();
+        graph
+            .connect(
+                PortRef { node: 1, port: 0 },
+                PortRef { node: 3, port: 0 },
+                PortType::Audio,
+            )
+            .unwrap();
+        graph
+            .connect(
+                PortRef { node: 3, port: 0 },
+                PortRef { node: 2, port: 0 },
+                PortType::Audio,
+            )
+            .unwrap();
+
+        let macro_def = MacroDefinition::new(1, "Gain macro", [0, 0, 0], 0.0);
+        let mut assignment = MacroAssignment {
+            id: 1,
+            macro_id: 1,
+            node: 3,
+            parameter: mixer_parameter_id(0, MixerParamKind::Gain),
+            min: 0.25,
+            max: 0.25,
+            curve: MacroCurve::Linear,
+            enabled: true,
+        };
+        let macro_plan = MacroPlan::new(vec![macro_def], vec![assignment.clone()]);
+        let mut host_bindings: HashMap<NodeId, Vec<MixerHostBinding>> = HashMap::new();
+        host_bindings.insert(
+            3,
+            vec![MixerHostBinding {
+                lane: 0,
+                kind: MixerParamKind::Pan,
+                host_slot: 0,
+                initial_host_value: 0.5,
+                host_owned: false,
+            }],
+        );
+        let mut compiled = graph
+            .compile_with_modules_and_mixer(
+                16,
+                48_000.0,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &HashMap::new(),
+                &host_bindings,
+                macro_plan,
+            )
+            .expect("compile mixer graph");
+
+        let run = |compiled: &mut CompiledGraph, host: f32| -> ([f32; 2], [f32; 2]) {
+            let in_l = vec![0.5f32; 8];
+            let in_r = vec![0.25f32; 8];
+            let mut out_l = vec![0.0f32; 8];
+            let mut out_r = vec![0.0f32; 8];
+            let dry: [&[f32]; 2] = [&in_l, &in_r];
+            let mut output: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+            let mut midi_out = Vec::new();
+            assert!(compiled.process(
+                &dry,
+                &mut output,
+                &[],
+                &mut midi_out,
+                8,
+                &[host]
+            ));
+            ([out_l[0], out_r[0]], [out_l[7], out_r[7]])
+        };
+        // Macro forces gain normalized 0.25 -> linear 0.5. Host pan untouched at initial 0.5
+        // (center). First block ramps, second is steady.
+        let _ = run(&mut compiled, 0.5);
+        let (_, last) = run(&mut compiled, 0.5);
+        assert!((last[0] - 0.25).abs() < 1e-5, "L {last:?}");
+        assert!((last[1] - 0.125).abs() < 1e-5, "R {last:?}");
+
+        // Host pan automation overrides the lane pan (0.0 = full left) and stays latched when
+        // the host value returns to its initial 0.5 center value only if it was touched.
+        let _ = run(&mut compiled, 0.0);
+        let (_, last) = run(&mut compiled, 0.0);
+        // Macro gain (0.5) still applies: 0.5 input * 0.5 gain = 0.25 on the left channel only.
+        assert!((last[0] - 0.25).abs() < 1e-5, "hard left L {last:?}");
+        assert!(last[1].abs() < 1e-5, "hard left R {last:?}");
+
+        // Macro mute assignment silences the lane.
+        assignment.parameter = mixer_parameter_id(0, MixerParamKind::Mute);
+        assignment.min = 1.0;
+        assignment.max = 1.0;
+        let macro_plan = MacroPlan::new(
+            vec![MacroDefinition::new(1, "Mute macro", [0, 0, 0], 0.0)],
+            vec![assignment],
+        );
+        let mut compiled = graph
+            .compile_with_modules_and_mixer(
+                16,
+                48_000.0,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                macro_plan,
+            )
+            .expect("compile muted mixer graph");
+        let _ = run(&mut compiled, 0.5);
+        let (_, last) = run(&mut compiled, 0.5);
+        assert!(last[0].abs() < 1e-6 && last[1].abs() < 1e-6, "muted {last:?}");
+
+        // Parameter id round trip and defaults.
+        assert_eq!(
+            mixer_parameter_lane_kind(mixer_parameter_id(3, MixerParamKind::Solo)),
+            Some((3, MixerParamKind::Solo))
+        );
+        assert_eq!(mixer_parameter_lane_kind(0), None);
+        assert_eq!(mixer_parameter_default_normalized(MixerParamKind::Gain), 0.5);
+        assert_eq!(mixer_parameter_default_normalized(MixerParamKind::Mute), 0.0);
+        let mut settings = MixerLaneSettings::default();
+        mixer_parameter_apply(&mut settings, MixerParamKind::Gain, 0.5);
+        assert!((settings.gain - 1.0).abs() < 1e-6);
+        assert_eq!(mixer_parameter_display(MixerParamKind::Gain, 0.5), "0.0 dB");
+        assert_eq!(mixer_parameter_display(MixerParamKind::Pan, 0.5), "C");
+        assert_eq!(mixer_parameter_display(MixerParamKind::Mute, 1.0), "On");
     }
 
     #[test]

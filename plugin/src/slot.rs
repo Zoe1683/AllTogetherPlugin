@@ -29,10 +29,13 @@ use crossbeam::queue::ArrayQueue;
 use host_core::i18n::{tr, Language};
 use host_core::tr_fmt;
 use host_core::graph::{
-    sanitize_connection_gain, sanitize_midi_channel_filter, CompiledGraph, Connection,
-    ConnectionGainControl, ConnectionMidiFilter, Graph, GraphError, GraphNode, GraphPluginNode,
-    MixerControl, MixerLaneSettings, ModuleHostBinding, NodeId, NodeKind, PortRef, PortType,
-    INPUT_NODE_ID, MAX_LATENCY_SAMPLES, MAX_OUTPUT_PORTS, MIDI_BLOCK_CAPACITY, OUTPUT_NODE_ID,
+    mixer_parameter_default_normalized, mixer_parameter_display, mixer_parameter_from_settings,
+    mixer_parameter_id, mixer_parameter_lane_kind, sanitize_connection_gain,
+    sanitize_midi_channel_filter, CompiledGraph,
+    Connection, ConnectionGainControl, ConnectionMidiFilter, Graph, GraphError, GraphNode,
+    GraphPluginNode, MixerControl, MixerHostBinding, MixerLaneSettings, MixerParamKind,
+    ModuleHostBinding, NodeId, NodeKind, PortRef, PortType, INPUT_NODE_ID, MAX_LATENCY_SAMPLES,
+    MAX_OUTPUT_PORTS, MIDI_BLOCK_CAPACITY, MIXER_PARAMETER_MAX_LANES, OUTPUT_NODE_ID,
 };
 use host_core::macros::{
     load_macro_value, sanitize_unit, store_macro_value, AftertouchState, MacroAssignment,
@@ -3932,6 +3935,13 @@ struct ModuleMeta {
     exposed: Vec<ExposedParamInfo>,
 }
 
+/// UI/macro metadata of one mixer node (lane parameters exposed like module parameters).
+struct MixerMeta {
+    node_id: NodeId,
+    macro_params: Arc<Vec<MacroParamInfo>>,
+    exposed: Vec<ExposedParamInfo>,
+}
+
 /// Metadata kept for a restored plugin node whose binary could not be loaded.
 struct MissingPluginMeta {
     node_id: NodeId,
@@ -4236,6 +4246,17 @@ impl Loader {
             PlanKind::Module(module) => {
                 module_parameter_descriptor(module.kind, parameter)?;
                 Some(sanitize_unit(module.state.parameter(parameter)))
+            }
+            PlanKind::Mixer { lanes, settings } => {
+                let (lane, kind) = mixer_parameter_lane_kind(parameter)?;
+                if lane >= *lanes {
+                    return None;
+                }
+                let lane_settings = settings.get(lane).copied().unwrap_or_default();
+                Some(sanitize_unit(mixer_parameter_from_settings(
+                    lane_settings,
+                    kind,
+                )))
             }
             PlanKind::Plugin(_) => {
                 let live = self.live_plugins.get(&node).cloned()?;
@@ -5174,9 +5195,20 @@ impl Loader {
                                     return Err(tr("Unknown target parameter on this module", "Paramètre cible inconnu sur ce module").to_string());
                                 }
                             }
+                            PlanKind::Mixer { lanes, .. } => {
+                                if parameter != UNSET_TARGET_PARAMETER {
+                                    let Some((lane, _)) = mixer_parameter_lane_kind(parameter)
+                                    else {
+                                        return Err(tr("Unknown target parameter on this mixer", "Paramètre cible inconnu sur ce mixeur").to_string());
+                                    };
+                                    if lane >= *lanes {
+                                        return Err(tr("Unknown target parameter on this mixer", "Paramètre cible inconnu sur ce mixeur").to_string());
+                                    }
+                                }
+                            }
                             _ => {
                                 return Err(
-                                    tr("A modulation target must be a plugin or module node", "La cible d'une modulation doit être un nœud plugin ou module")
+                                    tr("A modulation target must be a plugin, module or mixer node", "La cible d'une modulation doit être un nœud plugin, module ou mixeur")
                                         .to_string(),
                                 )
                             }
@@ -6484,6 +6516,82 @@ impl Loader {
             });
         }
 
+        // Phase 2c: expose mixer lane parameters (Gain, Pan, Mute, Solo per lane) like module
+        // parameters: parameter browser/macro matrix metadata plus generic host slots after
+        // plugin and module parameters.
+        let mut mixer_meta: Vec<MixerMeta> = Vec::new();
+        let mut mixer_host_bindings: HashMap<NodeId, Vec<MixerHostBinding>> = HashMap::new();
+        for plan_node in &self.plan.nodes {
+            let PlanKind::Mixer { lanes, settings } = &plan_node.kind else {
+                continue;
+            };
+            let lane_count = (*lanes).min(MIXER_PARAMETER_MAX_LANES);
+            let mut macro_params = Vec::with_capacity(lane_count * 4);
+            let mut exposed = Vec::new();
+            let mut bindings = Vec::new();
+            for lane in 0..lane_count {
+                let lane_settings = settings
+                    .get(lane)
+                    .copied()
+                    .unwrap_or_default()
+                    .sanitized();
+                for kind in MixerParamKind::ALL {
+                    let id = mixer_parameter_id(lane, kind);
+                    let (kind_title, short_kind, units, step_count) = match kind {
+                        MixerParamKind::Gain => (tr("Gain", "Gain"), "Gain", "dB", 0),
+                        MixerParamKind::Pan => (tr("Pan", "Pan"), "Pan", "", 0),
+                        MixerParamKind::Mute => (tr("Mute", "Mute"), "M", "", 1),
+                        MixerParamKind::Solo => (tr("Solo", "Solo"), "S", "", 1),
+                    };
+                    let title = tr_fmt!("Lane {} {}", "Voie {} {}", lane + 1, kind_title);
+                    let short_title = format!("L{} {short_kind}", lane + 1);
+                    let default_normalized = mixer_parameter_default_normalized(kind);
+                    macro_params.push(MacroParamInfo {
+                        id,
+                        title: title.clone(),
+                        short_title,
+                        units: units.to_string(),
+                        step_count,
+                        default_normalized: f64::from(default_normalized),
+                        plugin_params: None,
+                    });
+                    if next_slot < EXPOSED_PARAMETER_COUNT {
+                        let mut current = mixer_parameter_from_settings(lane_settings, kind);
+                        let host_owned = host_binding_current(next_slot, plan_node.id, id)
+                            && host_snapshot.is_touched(next_slot);
+                        if host_owned {
+                            current = host_snapshot.value(next_slot).clamp(0.0, 1.0);
+                        }
+                        bindings.push(MixerHostBinding {
+                            lane,
+                            kind,
+                            host_slot: next_slot,
+                            initial_host_value: host_snapshot.value(next_slot),
+                            host_owned,
+                        });
+                        exposed.push(ExposedParamInfo {
+                            index: next_slot,
+                            node_id: Some(plan_node.id),
+                            hosted_id: Some(id),
+                            title,
+                            default_normalized: f64::from(default_normalized),
+                            current_value: f64::from(current),
+                            display: mixer_parameter_display(kind, current),
+                        });
+                        next_slot += 1;
+                    }
+                }
+            }
+            if !bindings.is_empty() {
+                mixer_host_bindings.insert(plan_node.id, bindings);
+            }
+            mixer_meta.push(MixerMeta {
+                node_id: plan_node.id,
+                macro_params: Arc::new(macro_params),
+                exposed,
+            });
+        }
+
         // Compile the macro plan off the audio thread: keep only assignments whose macro/source
         // exists and whose target node + parameter currently exist. Rows with missing targets
         // stay in the UI model/plan but are not sent to any plugin/module.
@@ -6514,6 +6622,12 @@ impl Loader {
                 }) || module_meta.iter().any(|module| {
                     module.node_id == assignment.node
                         && module
+                            .macro_params
+                            .iter()
+                            .any(|param| param.id == assignment.parameter)
+                }) || mixer_meta.iter().any(|mixer| {
+                    mixer.node_id == assignment.node
+                        && mixer
                             .macro_params
                             .iter()
                             .any(|param| param.id == assignment.parameter)
@@ -7007,12 +7121,13 @@ impl Loader {
 
         // Phase 5: compile (topological order, preallocated buffers, no allocation afterwards).
         let mut compiled = graph
-            .compile_with_modules(
+            .compile_with_modules_and_mixer(
                 config.max_block_size,
                 config.sample_rate,
                 &mut processors,
                 &mut module_processors,
                 &module_host_bindings,
+                &mixer_host_bindings,
                 macro_plan,
             )
             .map_err(|err| match err {
@@ -7076,6 +7191,13 @@ impl Loader {
                 }
             }
         }
+        for meta in &mixer_meta {
+            for entry in &meta.exposed {
+                if let Some(slot) = params.get_mut(entry.index) {
+                    *slot = entry.clone();
+                }
+            }
+        }
         let mut nodes_status = Vec::with_capacity(self.plan.nodes.len());
         for plan_node in &self.plan.nodes {
             let (audio_inputs, audio_outputs) = graph
@@ -7089,6 +7211,9 @@ impl Loader {
                 .iter()
                 .find(|meta| meta.node_id == plan_node.id);
             let module_meta_entry = module_meta
+                .iter()
+                .find(|meta| meta.node_id == plan_node.id);
+            let mixer_meta_entry = mixer_meta
                 .iter()
                 .find(|meta| meta.node_id == plan_node.id);
             let kind = match plan_node.kind {
@@ -7177,6 +7302,7 @@ impl Loader {
                 parameters: meta
                     .map(|meta| Arc::clone(&meta.macro_params))
                     .or_else(|| module_meta_entry.map(|meta| Arc::clone(&meta.macro_params)))
+                    .or_else(|| mixer_meta_entry.map(|meta| Arc::clone(&meta.macro_params)))
                     .unwrap_or_default(),
                 position: plan_node.position,
                 missing: missing.is_some(),
@@ -14623,6 +14749,83 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty());
+    }
+
+    #[test]
+    fn mixer_lane_parameters_are_exposed_as_macros_and_host_params() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        shared.request_add_mixer(2);
+        let graph = wait_graph(&slot, "mixer added", |graph| {
+            graph.nodes.iter().any(|node| node.kind == NodeKind::Mixer)
+        });
+        let mixer = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Mixer)
+            .expect("mixer node");
+        assert!(mixer.mixer.is_some());
+        assert_eq!(
+            mixer.parameters.len(),
+            2 * 4,
+            "each mixer lane exposes Gain, Pan, Mute and Solo"
+        );
+        let gain_id = mixer_parameter_id(0, MixerParamKind::Gain);
+        let gain = mixer
+            .parameters
+            .iter()
+            .find(|param| param.id == gain_id)
+            .expect("lane 0 gain parameter");
+        assert!(gain.title.contains("Gain"), "title: {}", gain.title);
+        assert_eq!(gain.units, "dB");
+        assert!((gain.default_normalized - 0.5).abs() < 1e-6);
+        let solo_id = mixer_parameter_id(1, MixerParamKind::Solo);
+        assert!(mixer.parameters.iter().any(|param| param.id == solo_id));
+
+        // Mixer parameters take the remaining generic host slots when plugins/modules did not.
+        let exposed: Vec<_> = graph
+            .params
+            .iter()
+            .filter(|param| param.node_id == Some(mixer.id))
+            .collect();
+        assert_eq!(exposed.len(), 8);
+        assert!(exposed
+            .iter()
+            .any(|param| param.hosted_id == Some(gain_id) && param.index < EXPOSED_PARAMETER_COUNT));
+
+        // Macro assignments can target mixer parameters and survive a graph rebuild.
+        shared.request_add_macro_assignment(1, mixer.id, gain_id);
+        let graph = wait_graph(&slot, "macro assigned to mixer", |graph| {
+            graph
+                .macro_assignments
+                .iter()
+                .any(|assignment| assignment.node == mixer.id && assignment.parameter == gain_id)
+        });
+        assert_eq!(graph.macro_assignments.len(), 1);
+        // Another rebuild (e.g. renaming) keeps the mixer parameter exposed and assignment valid.
+        shared.request_add_mixer(1);
+        let graph = wait_graph(&slot, "second mixer added", |graph| {
+            graph
+                .nodes
+                .iter()
+                .filter(|node| node.kind == NodeKind::Mixer)
+                .count()
+                == 2
+        });
+        assert!(graph
+            .macro_assignments
+            .iter()
+            .any(|assignment| assignment.node == mixer.id && assignment.parameter == gain_id));
+        assert!(graph
+            .nodes
+            .iter()
+            .find(|node| node.id == mixer.id)
+            .is_some_and(|node| node.parameters.len() == 8));
+        slot.deactivate();
+        drop(slot);
     }
 
     #[test]
