@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crossbeam::queue::ArrayQueue;
 use host_core::i18n::{tr, Language};
 use host_core::tr_fmt;
 use host_core::graph::{
@@ -442,6 +443,142 @@ impl ExposedParamInfo {
     }
 }
 
+/// Capacity of the lock-free queue carrying direct parameter edits from the UI thread to the
+/// audio thread for hosted plugins. When the queue is full the oldest pending edit is dropped so
+/// the latest slider position always reaches the plugin.
+pub const PLUGIN_PARAM_EDIT_QUEUE_CAPACITY: usize = 256;
+
+/// Lock-free value cache and pending-edit queue of one hosted plugin instance. Shared between the
+/// loader, the UI thread (parameter browser) and the audio thread; all operations are allocation-
+/// free and never block.
+struct PluginParamValues {
+    /// Sorted `(hosted parameter id, parameter index)` pairs for binary-search lookup.
+    lookup: Vec<(ParamId, u32)>,
+    /// Latest normalized value of each parameter, indexed like `PluginInstance::parameter_info`.
+    values: Vec<AtomicU32>,
+}
+
+impl PluginParamValues {
+    fn new(param_infos: &[PluginParamInfo]) -> Self {
+        let mut lookup: Vec<(ParamId, u32)> = param_infos
+            .iter()
+            .enumerate()
+            .map(|(index, param)| (param.id, index as u32))
+            .collect();
+        lookup.sort_unstable_by_key(|(id, _)| *id);
+        let values = param_infos
+            .iter()
+            .map(|param| {
+                let value = if param.default_normalized.is_finite() {
+                    param.default_normalized.clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                AtomicU32::new(value.to_bits())
+            })
+            .collect();
+        Self { lookup, values }
+    }
+
+    fn index_of(&self, id: ParamId) -> Option<usize> {
+        self.lookup
+            .binary_search_by_key(&id, |(candidate, _)| *candidate)
+            .ok()
+            .map(|slot| self.lookup[slot].1 as usize)
+    }
+
+    fn store_index(&self, index: usize, value: f32) {
+        let value = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(slot) = self.values.get(index) {
+            slot.store(value.to_bits(), Ordering::Release);
+        }
+    }
+
+    fn store(&self, id: ParamId, value: f32) {
+        if let Some(index) = self.index_of(id) {
+            self.store_index(index, value);
+        }
+    }
+
+    fn value(&self, id: ParamId) -> Option<f32> {
+        let index = self.index_of(id)?;
+        let slot = self.values.get(index)?;
+        Some(f32::from_bits(slot.load(Ordering::Acquire)))
+    }
+}
+
+/// Shared handle for reading and editing the parameters of one hosted plugin node from the UI.
+#[derive(Clone)]
+pub struct PluginParameterHandle {
+    values: Arc<PluginParamValues>,
+    pending: Arc<ArrayQueue<(ParamId, f32)>>,
+}
+
+impl PartialEq for PluginParameterHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.values, &other.values)
+    }
+}
+
+impl std::fmt::Debug for PluginParameterHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginParameterHandle")
+            .field("parameters", &self.values.values.len())
+            .finish()
+    }
+}
+
+impl PluginParameterHandle {
+    fn new(param_infos: &[PluginParamInfo]) -> Self {
+        Self {
+            values: Arc::new(PluginParamValues::new(param_infos)),
+            pending: Arc::new(ArrayQueue::new(PLUGIN_PARAM_EDIT_QUEUE_CAPACITY)),
+        }
+    }
+
+    /// Latest known normalized value of hosted parameter `id` (UI thread).
+    pub fn value(&self, id: ParamId) -> Option<f32> {
+        self.values.value(id)
+    }
+
+    /// Records a normalized value in the shared cache without queuing an audio-thread edit
+    /// (used when the plugin receives the value through the generic host parameter instead).
+    pub fn record_value(&self, id: ParamId, value: f32) {
+        self.values.store(id, value);
+    }
+
+    /// Records a normalized value and queues a direct plugin edit for the next audio block.
+    /// Returns `false` only if the value is not finite or could not be queued.
+    pub fn queue_value(&self, id: ParamId, value: f32) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let value = value.clamp(0.0, 1.0);
+        self.values.store(id, value);
+        if self.pending.push((id, value)).is_err() {
+            // Drop the oldest pending edit so the latest value always gets through (the UI is
+            // the only producer; the audio thread may drain concurrently).
+            let _ = self.pending.pop();
+            if self.pending.push((id, value)).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn set_index(&self, index: usize, value: f32) {
+        self.values.store_index(index, value);
+    }
+
+    fn pop_pending(&self) -> Option<(ParamId, f32)> {
+        self.pending.pop()
+    }
+}
+
 /// Public description of one hosted plugin parameter that can be targeted by a macro assignment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MacroParamInfo {
@@ -451,9 +588,15 @@ pub struct MacroParamInfo {
     pub units: String,
     pub step_count: i32,
     pub default_normalized: f64,
+    /// Live value cache + edit queue for hosted plugin parameters; `None` for built-in module
+    /// parameters (edited through their `ModuleControl`).
+    pub plugin_params: Option<PluginParameterHandle>,
 }
 
-fn macro_param_info(param: &PluginParamInfo) -> Option<MacroParamInfo> {
+fn macro_param_info(
+    param: &PluginParamInfo,
+    plugin_params: &PluginParameterHandle,
+) -> Option<MacroParamInfo> {
     if param.hidden || param.read_only || !param.can_automate || param.is_bypass {
         return None;
     }
@@ -464,6 +607,7 @@ fn macro_param_info(param: &PluginParamInfo) -> Option<MacroParamInfo> {
         units: param.units.clone(),
         step_count: param.step_count,
         default_normalized: param.default_normalized,
+        plugin_params: Some(plugin_params.clone()),
     })
 }
 
@@ -831,6 +975,8 @@ impl Drop for HostedPluginInner {
 /// editor windows and held notes survive every graph edit.
 struct HostedPluginCore {
     inner: UnsafeCell<HostedPluginInner>,
+    /// Shared live parameter values and UI-to-audio edit queue of this plugin instance.
+    parameters: PluginParameterHandle,
     /// Lock-free flag shared with the plugin backend, set when the plugin signals a latency change.
     latency_change_flag: Option<Arc<AtomicBool>>,
     /// Lock-free flag set by a CLAP plugin requesting its main-thread callback.
@@ -852,7 +998,11 @@ unsafe impl Sync for HostedPluginCore {}
 impl HostedPluginCore {
     /// Wraps an already configured plugin and preallocates its processing scratch buffers.
     /// Must run on the loader thread before the core is published to the audio thread.
-    fn new(plugin: Box<dyn PluginInstance>, max_block_size: usize) -> Result<Self, String> {
+    fn new(
+        plugin: Box<dyn PluginInstance>,
+        max_block_size: usize,
+        parameters: PluginParameterHandle,
+    ) -> Result<Self, String> {
         if max_block_size == 0 || max_block_size > MAX_BLOCK_SIZE_LIMIT {
             return Err(tr_fmt!(
                 "invalid maximum block size ({max_block_size}, expected 1..={MAX_BLOCK_SIZE_LIMIT})", "taille de bloc maximale invalide ({max_block_size}, attendu 1..={MAX_BLOCK_SIZE_LIMIT})"
@@ -875,6 +1025,7 @@ impl HostedPluginCore {
         let restart_request_flag = plugin.restart_request_flag();
         let host_callback_service = plugin.host_callback_service();
         Ok(Self {
+            parameters,
             latency_change_flag,
             host_callback_flag,
             restart_request_flag,
@@ -984,7 +1135,11 @@ impl HostedPluginCore {
         // SAFETY: the safety precondition above guarantees no audio-thread access to `inner`
         // while this shared reference is read.
         let inner = unsafe { &*self.inner.get() };
-        inner.plugin.parameter_value(id).ok()
+        let value = inner.plugin.parameter_value(id).ok();
+        if let Some(value) = value {
+            self.parameters.record_value(id, value as f32);
+        }
+        value
     }
 }
 
@@ -1002,6 +1157,8 @@ struct MacroTargetState {
 /// instance stays in the shared core.
 struct HostedPlugin {
     core: Arc<HostedPluginCore>,
+    /// Live parameter values and pending direct edits shared with the UI.
+    parameters: PluginParameterHandle,
     /// Generic host parameter index -> hosted parameter binding (fixed at build time).
     bindings: [Option<HostedParamBinding>; EXPOSED_PARAMETER_COUNT],
     /// Last host value observed for each generic parameter (to detect changes in `process()`).
@@ -1051,10 +1208,15 @@ impl HostedPlugin {
                 value: 0.0,
             })
             .collect();
-        let param_changes =
-            Vec::with_capacity(EXPOSED_PARAMETER_COUNT + macro_targets.len());
+        let param_changes = Vec::with_capacity(
+            EXPOSED_PARAMETER_COUNT
+                + macro_targets.len()
+                + PLUGIN_PARAM_EDIT_QUEUE_CAPACITY,
+        );
+        let parameters = core.parameters.clone();
         Self {
             core,
+            parameters,
             bindings,
             host_last,
             mapping,
@@ -1080,6 +1242,7 @@ impl HostedPlugin {
         macros: NodeMacroContext<'_>,
     ) {
         self.param_changes.clear();
+        let parameters = self.parameters.clone();
         for target in &mut self.macro_targets {
             target.active = false;
             target.value = 0.0;
@@ -1114,6 +1277,7 @@ impl HostedPlugin {
             if !target.last.is_finite() || value != target.last {
                 target.last = value;
                 if self.param_changes.len() < self.param_changes.capacity() {
+                    parameters.record_value(target.parameter, value);
                     self.param_changes.push(ParamChange {
                         id: target.parameter,
                         normalized: value as f64,
@@ -1148,6 +1312,7 @@ impl HostedPlugin {
                 self.mapping
                     .set_host_last_for(index, binding.hosted_id, value);
                 if self.param_changes.len() < self.param_changes.capacity() {
+                    parameters.record_value(binding.hosted_id, value);
                     self.param_changes.push(ParamChange {
                         id: binding.hosted_id,
                         normalized: value as f64,
@@ -1155,6 +1320,23 @@ impl HostedPlugin {
                     });
                 }
             }
+        }
+        // Direct parameter-browser edits queued by the UI thread take effect in the same block.
+        while self.param_changes.len() < self.param_changes.capacity() {
+            let Some((id, raw)) = parameters.pop_pending() else {
+                break;
+            };
+            let value = if raw.is_finite() {
+                raw.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            parameters.record_value(id, value);
+            self.param_changes.push(ParamChange {
+                id,
+                normalized: value as f64,
+                sample_offset: 0,
+            });
         }
     }
 
@@ -3632,6 +3814,8 @@ struct LivePlugin {
     editor: Option<Arc<dyn PluginEditor>>,
     core: Arc<HostedPluginCore>,
     param_mapping: Arc<HostedParamMapping>,
+    /// Shared live parameter values and UI-to-audio edit queue.
+    parameters: PluginParameterHandle,
 }
 
 impl LivePlugin {
@@ -3671,6 +3855,7 @@ struct PendingPlugin {
     midi_outputs: usize,
     param_infos: Vec<PluginParamInfo>,
     macro_params: Arc<Vec<MacroParamInfo>>,
+    parameters: PluginParameterHandle,
     bindings: [Option<HostedParamBinding>; EXPOSED_PARAMETER_COUNT],
     exposed: Vec<ExposedParamInfo>,
     keep_name: bool,
@@ -5581,6 +5766,7 @@ impl Loader {
                         midi_outputs: live.midi_outputs,
                         param_infos: live.param_infos.clone(),
                         macro_params: Arc::clone(&live.macro_params),
+                        parameters: live.parameters.clone(),
                         bindings: [None; EXPOSED_PARAMETER_COUNT],
                         exposed: Vec::new(),
                         keep_name: plugin_plan.keep_name,
@@ -5658,10 +5844,11 @@ impl Loader {
                     }
                     let midi_inputs = usize::from(!instance.midi_input_ports().is_empty());
                     let midi_outputs = usize::from(!instance.midi_output_ports().is_empty());
+                    let parameters = PluginParameterHandle::new(&param_infos);
                     let macro_params = Arc::new(
                         param_infos
                             .iter()
-                            .filter_map(macro_param_info)
+                            .filter_map(|param| macro_param_info(param, &parameters))
                             .collect::<Vec<_>>(),
                     );
                     pending.push(PendingPlugin {
@@ -5680,6 +5867,7 @@ impl Loader {
                         midi_outputs,
                         param_infos,
                         macro_params,
+                        parameters,
                         bindings: [None; EXPOSED_PARAMETER_COUNT],
                         exposed: Vec::new(),
                         keep_name: plugin_plan.keep_name,
@@ -5917,6 +6105,7 @@ impl Loader {
                         units: descriptor.units.to_string(),
                         step_count: descriptor.step_count,
                         default_normalized: f64::from(descriptor.default_normalized),
+                        plugin_params: None,
                     })
                     .collect(),
             );
@@ -6187,10 +6376,12 @@ impl Loader {
                     let on_hosted_edit = Arc::clone(&self.on_hosted_edit);
                     let edit_log = Arc::clone(&self.hosted_edit_log);
                     let callback_node_id = plugin.node_id;
+                    let callback_parameters = plugin.parameters.clone();
                     let edit_callback: ParameterEditCallback = Arc::new(move |id, normalized| {
                         // Record every hosted parameter edit for learn mode (lock-free: this
                         // callback may run on the audio thread for CLAP output events).
                         edit_log.record(callback_node_id, id);
+                        callback_parameters.record_value(id, normalized as f32);
                         if let Some(index) = mapping.host_index_for(id) {
                             on_hosted_edit(index, normalized);
                         }
@@ -6246,6 +6437,13 @@ impl Loader {
                         plugin.midi_inputs = usize::from(!instance.midi_input_ports().is_empty());
                         plugin.midi_outputs = usize::from(!instance.midi_output_ports().is_empty());
                     }
+                    // Refresh the live value cache for every parameter now that the plugin is
+                    // configured (restored state may differ from the parameter defaults).
+                    for (index, param) in plugin.param_infos.iter().enumerate() {
+                        if let Ok(value) = instance.parameter_value(param.id) {
+                            plugin.parameters.set_index(index, value as f32);
+                        }
+                    }
                     // Only keep an editor handle for plugins that actually declare a GUI;
                     // probing now (after configure/activation) works with plug-ins that require
                     // an active component.
@@ -6254,8 +6452,12 @@ impl Loader {
                     } else {
                         None
                     };
-                    let mut core = HostedPluginCore::new(instance, config.max_block_size)
-                        .map_err(|err| tr_fmt!("\"{}\": {err}", "« {} » : {err}", plugin.display_name))?;
+                    let mut core = HostedPluginCore::new(
+                        instance,
+                        config.max_block_size,
+                        plugin.parameters.clone(),
+                    )
+                    .map_err(|err| tr_fmt!("\"{}\": {err}", "« {} » : {err}", plugin.display_name))?;
                     core.start().map_err(|err| {
                         tr_fmt!("Could not start \"{}\": {err}", "Démarrage de « {} » impossible : {err}", plugin.display_name)
                     })?;
@@ -6284,6 +6486,7 @@ impl Loader {
                         editor: editor.clone(),
                         core: Arc::clone(&core),
                         param_mapping: Arc::clone(&param_mapping),
+                        parameters: plugin.parameters.clone(),
                     });
                     new_live.insert(plugin.node_id, live);
                     let hosted = HostedPlugin::new(
@@ -9074,6 +9277,87 @@ mod tests {
         assert!(
             (after_add - changed).abs() < 1e-6,
             "adding another plugin must keep the existing preset: changed={changed}, after={after_add}"
+        );
+
+        stop.store(true, Ordering::Release);
+        fake_audio.join().expect("fake audio thread");
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn parameter_browser_edits_reach_hosted_plugin_through_lock_free_queue() {
+        let Some(gain_path) = bundled_path("gain.vst3") else {
+            return;
+        };
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), noop_edit());
+        slot.activate(48_000.0, 64);
+        slot.shared().request_add_plugin(gain_path);
+        let graph = wait_graph(&slot, "gain added", |graph| graph.nodes.len() == 3);
+        let gain_id = node_id_by_format(&graph, "VST3");
+        let gain_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == gain_id)
+            .expect("gain node");
+        let gain_param = gain_node
+            .parameters
+            .iter()
+            .find(|param| param.title == "Gain")
+            .expect("Gain parameter")
+            .clone();
+        let handle = gain_param
+            .plugin_params
+            .clone()
+            .expect("hosted plugin parameter handle");
+        let host_values = host_values_from(&host_params);
+        let _ = process_peak(&mut slot, 64, 0.1, &host_values);
+
+        let shared = Arc::clone(slot.shared());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let fake_audio = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Acquire) {
+                if shared.pause_requested.load(Ordering::Acquire) {
+                    shared.audio_paused.store(true, Ordering::Release);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let gain_state = |patch: &SavedPatch| -> f64 {
+            let node = patch
+                .nodes
+                .iter()
+                .find(|node| node.id == gain_id)
+                .expect("gain node");
+            let blob = node
+                .plugin
+                .as_ref()
+                .and_then(|plugin| plugin.state.as_deref())
+                .expect("state blob");
+            let bytes = crate::patch::decode_blob(blob).expect("base64 blob");
+            let json: serde_json::Value = serde_json::from_slice(&bytes).expect("gain state json");
+            json["params"]["gain"]["f32"]
+                .as_f64()
+                .expect("gain f32 value")
+        };
+
+        let initial = gain_state(&slot.persisted_patch().snapshot());
+        assert!(handle.queue_value(gain_param.id, 0.25));
+        assert!(
+            (handle.value(gain_param.id).expect("cached value") - 0.25).abs() < 1e-6,
+            "the UI cache must reflect the queued edit immediately"
+        );
+        let _ = process_peak(&mut slot, 64, 0.1, &host_values);
+        assert!(
+            (handle.value(gain_param.id).expect("cached value") - 0.25).abs() < 1e-6,
+            "the audio thread must drain the pending edit"
+        );
+        let changed = gain_state(&slot.persisted_patch().snapshot());
+        assert!(
+            (changed - initial).abs() > 1e-3,
+            "the hosted plugin must receive the queued value: initial={initial}, changed={changed}"
         );
 
         stop.store(true, Ordering::Release);

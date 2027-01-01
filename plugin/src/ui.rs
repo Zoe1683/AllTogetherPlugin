@@ -59,8 +59,8 @@ use crate::scanner::{ScanController, ScanSnapshot};
 use crate::shortcuts::{ShortcutBridge, TextInputBridge, TextInputEvent, TextInputKey};
 use crate::slot::{
     module_node_size_for, sanitize_patch_title, GraphInfo, HostedEditLog, MacroInfo, MacroParamInfo,
-    NodeStatus, SlotShared, SlotStatus, EXPOSED_PARAMETER_COUNT, MACRO_COLOR_PALETTE,
-    MAX_MIXER_LANES,
+    NodeStatus, PluginParameterHandle, SlotShared, SlotStatus, EXPOSED_PARAMETER_COUNT,
+    MACRO_COLOR_PALETTE, MAX_MIXER_LANES,
 };
 use crate::theme::*;
 use crate::usage::{ProcessUsage, ProcessUsageSampler};
@@ -867,7 +867,7 @@ const PARAM_BROWSER_DEFAULT_WIDTH: f32 = 230.0;
 const PARAM_BROWSER_MIN_WIDTH: f32 = 180.0;
 const PARAM_BROWSER_MAX_WIDTH: f32 = 440.0;
 const PARAM_BROWSER_RAIL_WIDTH: f32 = 28.0;
-const PARAM_BROWSER_ROW_HEIGHT: f32 = 42.0;
+const PARAM_BROWSER_ROW_HEIGHT: f32 = 58.0;
 /// Maximum number of touched parameters kept in the "Recent Touched" history (newest first).
 const RECENT_TOUCHED_LIMIT: usize = 8;
 /// Warm highlight fill used for the last touched parameter row.
@@ -1107,6 +1107,8 @@ pub struct UiState {
     recent_touched: Vec<(NodeId, ParamId)>,
     /// Active inline keyboard editor for a module numeric value.
     module_value_edit: Option<ModuleValueEditState>,
+    /// Active inline keyboard editor for a parameter-browser value.
+    param_browser_value_edit: Option<ModuleValueEditState>,
     /// CPU/RAM usage sampler shown next to the latency in the footer (UI thread only).
     usage_sampler: ProcessUsageSampler,
     /// Next slow footer refresh deadline while the editor is idle (no continuous animation).
@@ -1297,6 +1299,7 @@ impl Default for UiState {
             param_browser_selected: None,
             recent_touched: Vec::new(),
             module_value_edit: None,
+            param_browser_value_edit: None,
             usage_sampler: ProcessUsageSampler::new(),
             next_idle_refresh: Instant::now() + Duration::from_millis(500),
             dynamics_signature: 0,
@@ -8936,8 +8939,65 @@ fn draw_module_value_editor(
     zoom: f32,
 ) -> ModuleValueEditResult {
     let field_id = module_value_edit_field_id(node, id);
+    draw_value_editor_with_parser(
+        ui,
+        rect,
+        &mut state.module_value_edit,
+        node,
+        id,
+        field_id,
+        zoom,
+        |input| parse_module_value_input(descriptor, input),
+    )
+}
+
+fn param_browser_value_edit_field_id(node: NodeId, id: ParamId) -> Id {
+    Id::new(("together_param_browser_value_edit", node, id))
+}
+
+/// Inline keyboard editor for a parameter-browser slider value.
+fn draw_param_browser_value_editor<F>(
+    ui: &mut Ui,
+    rect: Rect,
+    state: &mut UiState,
+    node: NodeId,
+    id: ParamId,
+    parse: F,
+) -> ModuleValueEditResult
+where
+    F: Fn(&str) -> Option<f32>,
+{
+    let field_id = param_browser_value_edit_field_id(node, id);
+    draw_value_editor_with_parser(
+        ui,
+        rect,
+        &mut state.param_browser_value_edit,
+        node,
+        id,
+        field_id,
+        1.0,
+        parse,
+    )
+}
+
+/// Inline keyboard editor shared by module controls and the parameter browser. `parse` receives
+/// the typed text and returns the normalized value, or `None` to cancel an invalid entry.
+#[allow(clippy::too_many_arguments)]
+fn draw_value_editor_with_parser<F>(
+    ui: &mut Ui,
+    rect: Rect,
+    edit_slot: &mut Option<ModuleValueEditState>,
+    node: NodeId,
+    id: ParamId,
+    field_id: Id,
+    zoom: f32,
+    parse: F,
+) -> ModuleValueEditResult
+where
+    F: Fn(&str) -> Option<f32>,
+{
     let result = {
-        let Some(edit) = state.module_value_edit.as_mut() else {
+        let Some(edit) = edit_slot.as_mut() else {
             return ModuleValueEditResult::StillEditing;
         };
         if edit.node != node || edit.parameter != id {
@@ -8946,7 +9006,7 @@ fn draw_module_value_editor(
         let font_size = (EDITABLE_VALUE_FONT_SIZE * zoom).max(1.0);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
-                .id_salt(("together_module_value_editor", node, id))
+                .id_salt(field_id)
                 .max_rect(rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
@@ -8982,7 +9042,7 @@ fn draw_module_value_editor(
         } else if escape {
             ModuleValueEditResult::Cancel
         } else if enter || output.response.lost_focus() {
-            match parse_module_value_input(descriptor, &edit.text) {
+            match parse(&edit.text) {
                 Some(value) => ModuleValueEditResult::Commit(value),
                 None => ModuleValueEditResult::Cancel,
             }
@@ -8991,7 +9051,7 @@ fn draw_module_value_editor(
         }
     };
     if !matches!(result, ModuleValueEditResult::StillEditing) {
-        state.module_value_edit = None;
+        *edit_slot = None;
     }
     result
 }
@@ -17741,6 +17801,254 @@ fn browser_learn_assign(
     learn_assignment(state, shared, graph, macro_id, node_id, param_id);
 }
 
+/// Parses a normalized parameter value typed as a percentage (for hosted plugin parameters
+/// which have no unit metadata in the browser snapshot).
+fn parse_normalized_percent_input(input: &str) -> Option<f32> {
+    let cleaned = input.trim().replace(',', ".");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let number_text = cleaned.trim_end_matches('%').trim();
+    let number: f64 = number_text.parse().ok()?;
+    if !number.is_finite() {
+        return None;
+    }
+    Some((number / 100.0).clamp(0.0, 1.0) as f32)
+}
+
+/// Records a parameter-browser touch for the "Recent Touched" history and routes it through
+/// the armed learn modes.
+fn touch_browser_parameter(
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node_id: NodeId,
+    param_id: ParamId,
+    state: &mut UiState,
+) {
+    record_touched_parameter(state, node_id, param_id);
+    learn_touch_parameter(state, shared, graph, node_id, param_id);
+}
+
+/// Applies a direct edit to a hosted plugin parameter: updates the shared live value cache, queues
+/// the change for the audio thread, keeps any bound generic host parameter in sync and, when
+/// `touch` is set, records the touch for learn mode / recent-touched history.
+#[allow(clippy::too_many_arguments)]
+fn commit_plugin_parameter_edit(
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node_id: NodeId,
+    handle: &PluginParameterHandle,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+    id: ParamId,
+    value: f32,
+    touch: bool,
+) {
+    if !value.is_finite() {
+        return;
+    }
+    let value = value.clamp(0.0, 1.0);
+    let _ = handle.queue_value(id, value);
+    if let Some((params, setter)) = host_sync {
+        sync_module_host_param(graph, params, setter, node_id, id, value);
+    }
+    if touch {
+        touch_browser_parameter(graph, shared, node_id, id, state);
+    }
+}
+
+/// Applies an edit from the parameter browser to whichever kind of node owns the parameter.
+/// Drag frames pass `touch = false` so the row does not jump to the "Recent Touched" section
+/// while the pointer is still dragging it; the touch is recorded when the drag stops.
+#[allow(clippy::too_many_arguments)]
+fn commit_browser_parameter_value(
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    param: &MacroParamInfo,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+    value: f32,
+    touch: bool,
+) {
+    if !value.is_finite() {
+        return;
+    }
+    let value = value.clamp(0.0, 1.0);
+    if let Some(control) = node.module.as_deref() {
+        control.set_parameter(param.id, value);
+        if let Some((params, setter)) = host_sync {
+            sync_module_host_param(graph, params, setter, node.id, param.id, value);
+        }
+        shared.request_set_module_parameter(node.id, param.id, value);
+        if touch {
+            touch_browser_parameter(graph, shared, node.id, param.id, state);
+        }
+    } else if let Some(handle) = param.plugin_params.as_ref() {
+        commit_plugin_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            handle,
+            state,
+            host_sync,
+            param.id,
+            value,
+            touch,
+        );
+    }
+}
+
+fn param_browser_value_edit_matches(state: &UiState, node: NodeId, id: ParamId) -> bool {
+    state
+        .param_browser_value_edit
+        .as_ref()
+        .is_some_and(|edit| edit.node == node && edit.parameter == id)
+}
+
+fn start_param_browser_value_edit(state: &mut UiState, node: NodeId, id: ParamId, text: String) {
+    state.param_browser_value_edit = Some(ModuleValueEditState {
+        node,
+        parameter: id,
+        text,
+        request_focus: true,
+        select_all: true,
+        dirty: false,
+    });
+}
+
+struct ParamBrowserSliderResult {
+    /// Whole slider row rect, used to place the inline keyboard editor.
+    value_rect: Rect,
+    changed: Option<f32>,
+    hovered: bool,
+    clicked: bool,
+    double_clicked: bool,
+    drag_stopped: bool,
+}
+
+/// Draws the compact horizontal slider + value box of one parameter-browser row.
+#[allow(clippy::too_many_arguments)]
+fn draw_param_browser_slider(
+    ui: &mut Ui,
+    row_rect: Rect,
+    node_id: NodeId,
+    param_id: ParamId,
+    normalized: f32,
+    value_text: &str,
+    editing: bool,
+    tooltip: &str,
+    accent: Color32,
+) -> ParamBrowserSliderResult {
+    let normalized = if normalized.is_finite() {
+        normalized.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let slider_rect = Rect::from_min_max(
+        pos2(row_rect.min.x + 6.0, row_rect.max.y - 22.0),
+        pos2(row_rect.max.x - 6.0, row_rect.max.y - 3.0),
+    );
+    let value_width = 52.0_f32.min(slider_rect.width() * 0.35).max(20.0);
+    let value_rect = Rect::from_min_max(
+        pos2(slider_rect.max.x - value_width, slider_rect.min.y),
+        slider_rect.max,
+    );
+    let track_rect = Rect::from_min_max(
+        slider_rect.min,
+        pos2((value_rect.min.x - 6.0).max(slider_rect.min.x + 1.0), slider_rect.max.y),
+    );
+    let track_bar = Rect::from_center_size(track_rect.center(), vec2(track_rect.width(), 6.0));
+    let slider_id = Id::new(("together_param_slider", node_id, param_id));
+    let mut changed = None;
+    let mut hovered = false;
+    let mut clicked = false;
+    let mut double_clicked = false;
+    let mut drag_stopped = false;
+    if !editing {
+        let response = ui.interact(slider_rect, slider_id, Sense::click_and_drag());
+        if response.dragged() {
+            let next = if ui.input(|input| input.modifiers.shift) {
+                let delta = fine_drag_normalized_delta(
+                    ui,
+                    slider_id,
+                    response.drag_delta().x,
+                    response.drag_started(),
+                    response.drag_stopped(),
+                );
+                (normalized + delta).clamp(0.0, 1.0)
+            } else {
+                if response.drag_stopped() {
+                    ui.data_mut(|data| data.remove_temp::<f32>(slider_id));
+                }
+                let delta = response.drag_delta().x / track_rect.width().max(1.0);
+                (normalized + delta).clamp(0.0, 1.0)
+            };
+            if (next - normalized).abs() > f32::EPSILON {
+                changed = Some(next);
+            }
+        }
+        hovered = response.hovered() || response.dragged();
+        double_clicked = response.double_clicked();
+        clicked = response.clicked() && !double_clicked;
+        drag_stopped = response.drag_stopped();
+        let _ = response
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text(tooltip.to_string());
+    }
+    let painter = ui.painter();
+    painter.rect_filled(track_bar, 3.0, CARD_BG);
+    painter.rect_stroke(
+        track_bar,
+        3.0,
+        Stroke::new(1.0_f32, BORDER_DIM),
+        StrokeKind::Inside,
+    );
+    if normalized > 0.0 {
+        let fill = Rect::from_min_size(
+            track_bar.min,
+            vec2(track_bar.width() * normalized, track_bar.height()),
+        );
+        painter.rect_filled(fill, 3.0, accent);
+    }
+    let knob_x = track_bar.min.x + track_bar.width() * normalized;
+    painter.circle_filled(pos2(knob_x, track_bar.center().y), 4.5, accent);
+    let value_fill = if hovered {
+        CARD_HOVER
+    } else {
+        Color32::from_rgb(32, 32, 35)
+    };
+    painter.rect_filled(value_rect, 3.0, value_fill);
+    painter.rect_stroke(
+        value_rect,
+        3.0,
+        Stroke::new(
+            1.0_f32,
+            if hovered { accent } else { BORDER_DIM },
+        ),
+        StrokeKind::Inside,
+    );
+    if !editing {
+        painter
+            .with_clip_rect(value_rect)
+            .text(
+                value_rect.center(),
+                Align2::CENTER_CENTER,
+                value_text,
+                FontId::proportional(10.0),
+                TEXT_COLOR,
+            );
+    }
+    ParamBrowserSliderResult {
+        value_rect: slider_rect,
+        changed,
+        hovered,
+        clicked,
+        double_clicked,
+        drag_stopped,
+    }
+}
+
 /// Right-hand parameter browser, similar to the left plugin browser: collapsible/resizable,
 /// searchable, filterable by assignment state and virtualized so even plugins exposing thousands
 /// of parameters stay responsive. It only lists the parameters of the node currently selected in
@@ -17750,6 +18058,7 @@ fn draw_param_browser_panel(
     state: &mut UiState,
     shared: &Arc<SlotShared>,
     status: &SlotStatus,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
 ) {
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), ui.available_height()), Sense::hover());
@@ -17774,6 +18083,7 @@ fn draw_param_browser_panel(
             .clicked()
             {
                 state.param_browser_collapsed = true;
+                state.param_browser_value_edit = None;
             }
         });
     });
@@ -17801,6 +18111,7 @@ fn draw_param_browser_panel(
         .selected_node
         .and_then(|id| graph.nodes.iter().find(|node| node.id == id));
     let Some(selected_node) = selected_node else {
+        state.param_browser_value_edit = None;
         panel.add_space(4.0);
         panel.label(
             egui::RichText::new(
@@ -17811,6 +18122,13 @@ fn draw_param_browser_panel(
         );
         return;
     };
+    if state
+        .param_browser_value_edit
+        .as_ref()
+        .is_some_and(|edit| edit.node != selected_node.id)
+    {
+        state.param_browser_value_edit = None;
+    }
     if !matches!(selected_node.kind, NodeKind::Plugin | NodeKind::Module) {
         panel.add_space(4.0);
         panel.label(
@@ -18083,9 +18401,13 @@ fn draw_param_browser_panel(
                             vec2(ui.available_width(), PARAM_BROWSER_ROW_HEIGHT),
                             Sense::hover(),
                         );
+                        let header_height = 32.0_f32.min(PARAM_BROWSER_ROW_HEIGHT - 22.0);
                         let click_rect = Rect::from_min_max(
                             row_rect.min,
-                            pos2(row_rect.max.x - 28.0, row_rect.max.y),
+                            pos2(
+                                row_rect.max.x - 28.0,
+                                row_rect.min.y + header_height,
+                            ),
                         );
                         let row_response = ui.interact(
                             click_rect,
@@ -18093,7 +18415,7 @@ fn draw_param_browser_panel(
                             Sense::click(),
                         );
                         let add_rect = Rect::from_center_size(
-                            pos2(row_rect.max.x - 14.0, row_rect.center().y),
+                            pos2(row_rect.max.x - 14.0, row_rect.min.y + 16.0),
                             vec2(20.0, 20.0),
                         );
                         let add_response = ui.interact(
@@ -18105,6 +18427,30 @@ fn draw_param_browser_panel(
                             state.param_browser_selected == Some((node.id, param.id));
                         let last_touched = is_last_touched(state, node.id, param.id);
                         let hovered = row_response.hovered() || add_response.hovered();
+                        // Current value and display text: module controls expose their live
+                        // value and unit formatting; hosted plugins share a lock-free value cache.
+                        let default_value = if param.default_normalized.is_finite() {
+                            param.default_normalized.clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        let module_kind = node.module_kind.filter(|_| node.module.is_some());
+                        let current = if let Some(control) = node.module.as_deref() {
+                            control.parameter(param.id)
+                        } else if let Some(handle) = param.plugin_params.as_ref() {
+                            handle.value(param.id).unwrap_or(default_value)
+                        } else {
+                            default_value
+                        };
+                        let descriptor = module_kind
+                            .and_then(|kind| module_parameter_descriptor(kind, param.id));
+                        let value_text = descriptor
+                            .map(|descriptor| descriptor.display(current))
+                            .filter(|text| !text.is_empty())
+                            .unwrap_or_else(|| {
+                                format!("{:.0} %", current.clamp(0.0, 1.0) * 100.0)
+                            });
+                        let editing = param_browser_value_edit_matches(state, node.id, param.id);
                         if last_touched {
                             ui.painter().rect_filled(row_rect, 0.0, LAST_TOUCHED_BG);
                             ui.painter().rect_filled(
@@ -18154,19 +18500,19 @@ fn draw_param_browser_panel(
                             "{} · id {} · default {:.0} %", "{} · id {} · défaut {:.0} %",
                             node.name,
                             param.id,
-                            param.default_normalized.clamp(0.0, 1.0) * 100.0
+                            default_value * 100.0
                         );
                         let text_x = row_rect.min.x + if last_touched { 10.0 } else { 6.0 };
                         let painter = ui.painter().with_clip_rect(click_rect);
                         painter.text(
-                            pos2(text_x, row_rect.min.y + 12.0),
+                            pos2(text_x, row_rect.min.y + 10.0),
                             Align2::LEFT_CENTER,
                             &title,
                             FontId::proportional(12.5),
                             if last_touched { HIGHLIGHT } else { TEXT_COLOR },
                         );
                         painter.text(
-                            pos2(text_x, row_rect.min.y + 29.0),
+                            pos2(text_x, row_rect.min.y + 25.0),
                             Align2::LEFT_CENTER,
                             &meta,
                             FontId::proportional(10.5),
@@ -18176,9 +18522,112 @@ fn draw_param_browser_panel(
                             for (index, definition) in assigned.iter().take(4).enumerate() {
                                 let center = pos2(
                                     click_rect.max.x - 8.0 - index as f32 * 9.0,
-                                    row_rect.center().y,
+                                    click_rect.center().y + 3.0,
                                 );
                                 painter.circle_filled(center, 4.0, definition.color);
+                            }
+                        }
+                        let slider_tooltip = format!(
+                            "{title} : {value_text}\n{}",
+                            tr(
+                                "Drag to change · click to type · double-click to reset",
+                                "Glisser pour modifier · cliquer pour saisir · double-clic pour réinitialiser",
+                            )
+                        );
+                        let slider_result = draw_param_browser_slider(
+                            ui,
+                            row_rect,
+                            node.id,
+                            param.id,
+                            current,
+                            &value_text,
+                            editing,
+                            &slider_tooltip,
+                            if last_touched { HIGHLIGHT } else { ACCENT },
+                        );
+                        if editing {
+                            let parse_input = |input: &str| -> Option<f32> {
+                                match descriptor {
+                                    Some(descriptor) => parse_module_value_input(descriptor, input),
+                                    None => parse_normalized_percent_input(input),
+                                }
+                            };
+                            match draw_param_browser_value_editor(
+                                ui,
+                                slider_result.value_rect,
+                                state,
+                                node.id,
+                                param.id,
+                                parse_input,
+                            ) {
+                                ModuleValueEditResult::Commit(value) => {
+                                    commit_browser_parameter_value(
+                                        graph,
+                                        shared,
+                                        node,
+                                        param,
+                                        state,
+                                        host_sync,
+                                        value,
+                                        true,
+                                    );
+                                }
+                                ModuleValueEditResult::ResetDefault => {
+                                    commit_browser_parameter_value(
+                                        graph,
+                                        shared,
+                                        node,
+                                        param,
+                                        state,
+                                        host_sync,
+                                        default_value,
+                                        true,
+                                    );
+                                }
+                                ModuleValueEditResult::Cancel
+                                | ModuleValueEditResult::StillEditing => {}
+                            }
+                        } else {
+                            if slider_result.hovered {
+                                state.hover_value = Some(current);
+                            }
+                            if let Some(value) = slider_result.changed {
+                                commit_browser_parameter_value(
+                                    graph,
+                                    shared,
+                                    node,
+                                    param,
+                                    state,
+                                    host_sync,
+                                    value,
+                                    slider_result.drag_stopped,
+                                );
+                            } else if slider_result.drag_stopped {
+                                touch_browser_parameter(
+                                    graph,
+                                    shared,
+                                    node.id,
+                                    param.id,
+                                    state,
+                                );
+                            } else if slider_result.double_clicked {
+                                commit_browser_parameter_value(
+                                    graph,
+                                    shared,
+                                    node,
+                                    param,
+                                    state,
+                                    host_sync,
+                                    default_value,
+                                    true,
+                                );
+                            } else if slider_result.clicked {
+                                start_param_browser_value_edit(
+                                    state,
+                                    node.id,
+                                    param.id,
+                                    value_text.clone(),
+                                );
                             }
                         }
                         let midi_cc_learn_active = state.learn_midi_cc_mode;
@@ -18213,8 +18662,7 @@ fn draw_param_browser_panel(
                             if active { VOID_BG } else { TEXT_DIM },
                         );
                         if row_response.hovered() {
-                            state.hover_value =
-                                Some((param.default_normalized as f32).clamp(0.0, 1.0));
+                            state.hover_value = Some(current);
                         }
                         if add_response.clicked() {
                             browser_learn_assign(state, shared, graph, node.id, param.id);
@@ -20546,6 +20994,7 @@ fn poll_preset_task(
             state.param_browser_selected = None;
             state.param_browser_collapsed_nodes.clear();
             state.module_value_edit = None;
+            state.param_browser_value_edit = None;
             state.canvas.selected_node = None;
             state.canvas.selected_connection = None;
             state.canvas.drag = Drag::None;
@@ -24238,6 +24687,7 @@ pub fn ui_update(
                                     state,
                                     shared,
                                     &status_for_ui,
+                                    Some((params, setter)),
                                 );
                             },
                         );
@@ -28387,6 +28837,7 @@ mod tests {
             units: String::new(),
             step_count: 0,
             default_normalized: 0.5,
+            plugin_params: None,
         }
     }
 
@@ -28705,7 +29156,7 @@ mod tests {
                             vec2(250.0, 580.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                draw_param_browser_panel(ui, &mut state, &shared, &status);
+                                draw_param_browser_panel(ui, &mut state, &shared, &status, None);
                             },
                         );
                     });
@@ -28729,7 +29180,7 @@ mod tests {
                             vec2(250.0, 580.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                draw_param_browser_panel(ui, &mut state, &shared, &status);
+                                draw_param_browser_panel(ui, &mut state, &shared, &status, None);
                             },
                         );
                     });
@@ -28759,7 +29210,7 @@ mod tests {
                             vec2(250.0, 580.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                draw_param_browser_panel(ui, &mut state, &shared, &status);
+                                draw_param_browser_panel(ui, &mut state, &shared, &status, None);
                             },
                         );
                     });
@@ -28787,7 +29238,7 @@ mod tests {
                             vec2(250.0, 580.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                draw_param_browser_panel(ui, &mut state, &shared, &status);
+                                draw_param_browser_panel(ui, &mut state, &shared, &status, None);
                             },
                         );
                     });
@@ -28797,6 +29248,259 @@ mod tests {
         assert!(ctx
             .read_response(Id::new(("together_param_add", 4, 20)))
             .is_none());
+        drop(slot);
+    }
+
+    #[test]
+    fn parameter_browser_slider_drags_types_and_resets_module_parameter() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Lfo, Some((40.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Lfo))
+        });
+        let lfo = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .expect("LFO node")
+            .clone();
+        let control = lfo.module.clone().expect("LFO control");
+        let params = test_ui_params(&slot, &host);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            param_browser_collapsed: false,
+            canvas: CanvasState {
+                selected_node: Some(lfo.id),
+                ..CanvasState::default()
+            },
+            ..UiState::default()
+        };
+        let mut time = 0.0_f64;
+        let mut frame = |state: &mut UiState, events: Vec<egui::Event>| {
+            time += 0.05;
+            headless_ui_frame(&ctx, state, &shared, &params, &host, &pending, events, time);
+        };
+        frame(&mut state, Vec::new());
+        frame(&mut state, Vec::new());
+        let slider_rect = ctx
+            .read_response(Id::new(("together_param_slider", lfo.id, 6)))
+            .expect("parameter browser slider")
+            .rect;
+        assert!(slider_rect.width() > 40.0);
+        let start = slider_rect.center();
+        macro_rules! click_slider {
+            ($state:expr, $pos:expr) => {{
+                frame(&mut $state, vec![egui::Event::PointerMoved($pos)]);
+                frame(
+                    &mut $state,
+                    vec![pointer_button_event($pos, PointerButton::Primary, true)],
+                );
+                frame(
+                    &mut $state,
+                    vec![pointer_button_event($pos, PointerButton::Primary, false)],
+                );
+            }};
+        }
+
+        // Drag left from the 100% default: the normalized value decreases and no editor opens.
+        frame(&mut state, vec![egui::Event::PointerMoved(start)]);
+        frame(
+            &mut state,
+            vec![pointer_button_event(start, PointerButton::Primary, true)],
+        );
+        for step in 1..=6 {
+            let position = start - vec2(4.0 * step as f32, 0.0);
+            frame(&mut state, vec![egui::Event::PointerMoved(position)]);
+        }
+        let end = start - vec2(24.0, 0.0);
+        frame(
+            &mut state,
+            vec![pointer_button_event(end, PointerButton::Primary, false)],
+        );
+        let dragged = control.parameter(6);
+        assert!(
+            (0.5..0.99).contains(&dragged),
+            "dragging the browser slider left should lower Amount, got {dragged}"
+        );
+        assert!(
+            !param_browser_value_edit_matches(&state, lfo.id, 6),
+            "dragging must not open the keyboard editor"
+        );
+        // The drag recorded the parameter as recently touched, which inserts the "Recent
+        // Touched" section and moves the row: render two frames and read its new position.
+        frame(&mut state, Vec::new());
+        frame(&mut state, Vec::new());
+        let slider_rect = ctx
+            .read_response(Id::new(("together_param_slider", lfo.id, 6)))
+            .expect("parameter browser slider after drag")
+            .rect;
+        let start = slider_rect.center();
+
+        // Single click opens the inline editor; typing a percentage commits on Enter.
+        click_slider!(state, start);
+        assert!(param_browser_value_edit_matches(&state, lfo.id, 6));
+        frame(&mut state, Vec::new());
+        state.text_input.push(TextInputEvent::Text("42 %".to_string()));
+        frame(&mut state, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        frame(&mut state, Vec::new());
+        assert!(
+            (control.parameter(6) - 0.42).abs() < 1e-4,
+            "typing 42 % in the browser should set Amount to 0.42, got {}",
+            control.parameter(6)
+        );
+        assert!(state.param_browser_value_edit.is_none());
+        // Let egui's double-click delay expire so the next clicks start a fresh click sequence.
+        for _ in 0..6 {
+            frame(&mut state, Vec::new());
+        }
+
+        // Double click resets the parameter to its descriptor default (Amount = 100%).
+        click_slider!(state, start);
+        click_slider!(state, start);
+        assert!(
+            (control.parameter(6) - 1.0).abs() < 1e-4,
+            "double click should reset Amount to 100%, got {}",
+            control.parameter(6)
+        );
+        assert!(
+            state.param_browser_value_edit.is_none(),
+            "double click must reset instead of leaving the editor open"
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn parameter_browser_slider_edits_hosted_plugin_parameter() {
+        let gain_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("bundled")
+            .join("gain.vst3");
+        if !gain_path.exists() {
+            eprintln!("skipping test: '{}' not built", gain_path.display());
+            return;
+        }
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_plugin(gain_path);
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 3);
+        let gain = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Plugin)
+            .expect("gain node")
+            .clone();
+        let gain_param = gain
+            .parameters
+            .iter()
+            .find(|param| param.title == "Gain")
+            .expect("Gain parameter")
+            .clone();
+        let handle = gain_param
+            .plugin_params
+            .clone()
+            .expect("hosted plugin parameter handle");
+        let default_value = (gain_param.default_normalized as f32).clamp(0.0, 1.0);
+        let params = test_ui_params(&slot, &host);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            param_browser_collapsed: false,
+            canvas: CanvasState {
+                selected_node: Some(gain.id),
+                ..CanvasState::default()
+            },
+            ..UiState::default()
+        };
+        let mut time = 0.0_f64;
+        let mut frame = |state: &mut UiState, events: Vec<egui::Event>| {
+            time += 0.05;
+            headless_ui_frame(&ctx, state, &shared, &params, &host, &pending, events, time);
+        };
+        frame(&mut state, Vec::new());
+        frame(&mut state, Vec::new());
+        let slider_rect = ctx
+            .read_response(Id::new(("together_param_slider", gain.id, gain_param.id)))
+            .expect("hosted plugin parameter slider")
+            .rect;
+        let start = slider_rect.center();
+        macro_rules! click_plugin_slider {
+            ($state:expr, $pos:expr) => {{
+                frame(&mut $state, vec![egui::Event::PointerMoved($pos)]);
+                frame(
+                    &mut $state,
+                    vec![pointer_button_event($pos, PointerButton::Primary, true)],
+                );
+                frame(
+                    &mut $state,
+                    vec![pointer_button_event($pos, PointerButton::Primary, false)],
+                );
+            }};
+        }
+
+        click_plugin_slider!(state, start);
+        assert!(param_browser_value_edit_matches(&state, gain.id, gain_param.id));
+        frame(&mut state, Vec::new());
+        state.text_input.push(TextInputEvent::Text("25 %".to_string()));
+        frame(&mut state, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        frame(&mut state, Vec::new());
+        assert!(
+            (handle.value(gain_param.id).expect("cached value") - 0.25).abs() < 1e-4,
+            "typing 25 % should set the hosted plugin parameter to 0.25, got {:?}",
+            handle.value(gain_param.id)
+        );
+        assert_eq!(
+            state.recent_touched.first(),
+            Some(&(gain.id, gain_param.id))
+        );
+        assert!(state.param_browser_value_edit.is_none());
+        // The edit inserted the "Recent Touched" section: render two frames and read the row's
+        // new position.
+        frame(&mut state, Vec::new());
+        frame(&mut state, Vec::new());
+        let slider_rect = ctx
+            .read_response(Id::new(("together_param_slider", gain.id, gain_param.id)))
+            .expect("hosted plugin parameter slider after edit")
+            .rect;
+        let start = slider_rect.center();
+        for _ in 0..6 {
+            frame(&mut state, Vec::new());
+        }
+
+        click_plugin_slider!(state, start);
+        click_plugin_slider!(state, start);
+        assert!(
+            (handle.value(gain_param.id).expect("cached value") - default_value).abs() < 1e-4,
+            "double click should reset the hosted parameter to {default_value}, got {:?}",
+            handle.value(gain_param.id)
+        );
+        assert!(state.param_browser_value_edit.is_none());
+        slot.deactivate();
         drop(slot);
     }
 
@@ -29512,6 +30216,7 @@ mod tests {
                 units: String::new(),
                 step_count: 0,
                 default_normalized: 0.5,
+                plugin_params: None,
             })
             .collect();
         let ctx = egui::Context::default();
@@ -29567,6 +30272,7 @@ mod tests {
                 units: String::new(),
                 step_count: 0,
                 default_normalized: 0.5,
+                plugin_params: None,
             }]),
             position: (0.0, 0.0),
             missing: false,
@@ -30815,6 +31521,7 @@ mod tests {
                         units: descriptor.units.to_string(),
                         step_count: descriptor.step_count,
                         default_normalized: f64::from(descriptor.default_normalized),
+                        plugin_params: None,
                     })
                     .collect(),
             );
