@@ -138,6 +138,38 @@ impl SampleBuffer {
         data[index0] + (data[index1] - data[index0]) * mix
     }
 
+    /// Linearly interpolated read inside the frame region `[region_start, region_start +
+    /// region_frames)`, wrapping around at the region boundaries (not the full sample).
+    pub fn sample_region_wrapped(
+        &self,
+        channel: usize,
+        region_start: usize,
+        region_frames: usize,
+        frame: f64,
+    ) -> f32 {
+        let frames = self.frames();
+        if frames == 0 || region_frames == 0 || !frame.is_finite() {
+            return 0.0;
+        }
+        let start = region_start.min(frames - 1);
+        let region_frames = region_frames.min(frames - start);
+        if region_frames == 0 {
+            return 0.0;
+        }
+        let region_f64 = region_frames as f64;
+        let mut local = frame.rem_euclid(region_f64);
+        if local >= region_f64 {
+            local = 0.0;
+        }
+        let index0 = (local.floor() as usize).min(region_frames - 1);
+        let index1 = (index0 + 1) % region_frames;
+        let mix = (local - local.floor()) as f32;
+        let data = self.channel(channel);
+        let a = data[start + index0];
+        let b = data[start + index1];
+        a + (b - a) * mix
+    }
+
     /// Linearly interpolated sample with wrap-around (granular reading, seamless loops).
     pub fn sample_wrapped(&self, channel: usize, frame: f32) -> f32 {
         let frames = self.frames();
@@ -750,5 +782,24 @@ mod tests {
         assert!((sample.sample_wrapped(0, 3.5) + 0.5).abs() < 1e-6);
         assert!((sample.sample_wrapped(0, -0.5) + 0.5).abs() < 1e-6);
         assert!((sample.sample_linear(0, 99.0) + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn region_wrapped_read_wraps_inside_the_region_only() {
+        let sample = SampleBuffer::from_stereo(
+            vec![0.0, 0.0, 1.0, 0.0, 0.0],
+            vec![0.0; 5],
+            48_000.0,
+            "region",
+        );
+        // Region [2, 4): frames 2 (=1.0) and 3 (=0.0).
+        assert!((sample.sample_region_wrapped(0, 2, 2, 0.0) - 1.0).abs() < 1e-6);
+        assert!((sample.sample_region_wrapped(0, 2, 2, 1.0) - 0.0).abs() < 1e-6);
+        // 1.5 is halfway between the last region frame and the wrapped first region frame.
+        assert!((sample.sample_region_wrapped(0, 2, 2, 1.5) - 0.5).abs() < 1e-6);
+        // Position 2 wraps to the region start (not to full-sample frame 0).
+        assert!((sample.sample_region_wrapped(0, 2, 2, 2.0) - 1.0).abs() < 1e-6);
+        // Negative positions wrap inside the region as well.
+        assert!((sample.sample_region_wrapped(0, 2, 2, -0.5) - 0.5).abs() < 1e-6);
     }
 }

@@ -8293,7 +8293,6 @@ struct ArpModule {
     sequence_len: usize,
     sequence_key: Option<ArpSeqKey>,
     sequence_built: bool,
-    actual_octaves: usize,
     /// Timing state (`next_grid_time` is in beats when `sync_beats` else absolute samples).
     clock_samples: f64,
     sync_beats: bool,
@@ -8330,7 +8329,6 @@ impl ArpModule {
             sequence_len: 0,
             sequence_key: None,
             sequence_built: false,
-            actual_octaves: 1,
             clock_samples: 0.0,
             sync_beats: false,
             next_grid_time: 0.0,
@@ -8361,7 +8359,7 @@ impl ArpModule {
         self.sequence_len = 0;
         self.sequence_key = None;
         self.sequence_built = false;
-        self.actual_octaves = 1;
+
         self.clock_samples = 0.0;
         self.sync_beats = false;
         self.next_grid_time = 0.0;
@@ -8538,7 +8536,7 @@ impl ArpModule {
         } else {
             params.octaves.clamp(1, ARP_MAX_OCTAVES)
         };
-        self.actual_octaves = octaves;
+
 
         let mode_velocity = match params.velocity_mode {
             1 => chord[0].velocity,
@@ -9710,7 +9708,6 @@ impl WavetableVoice {
 struct WavetableModule {
     control: Arc<ModuleControl>,
     table: Arc<Wavetable>,
-    sample_rate: f64,
     voices: [WavetableVoice; WAVETABLE_MAX_VOICES],
     next_age: u64,
     pitch_bend: [f32; 16],
@@ -9728,7 +9725,6 @@ impl WavetableModule {
         Self {
             control,
             table,
-            sample_rate: 48_000.0,
             voices: [WavetableVoice::SILENT; WAVETABLE_MAX_VOICES],
             next_age: 1,
             pitch_bend: [0.0; 16],
@@ -9849,7 +9845,6 @@ impl BuiltinModule for WavetableModule {
 
     fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
         validate_configure(sample_rate, max_block_size)?;
-        self.sample_rate = sample_rate;
         self.voices = [WavetableVoice::SILENT; WAVETABLE_MAX_VOICES];
         self.next_age = 1;
         self.pitch_bend = [0.0; 16];
@@ -9922,6 +9917,23 @@ impl BuiltinModule for WavetableModule {
         };
         let unison_gain = 0.25 / (unison as f32).sqrt();
         let spread_x = if unison > 1 { 0.5 } else { 0.0 };
+        // Unison frequency ratios and pan gains depend only on block-constant parameters:
+        // precompute them once instead of calling powf/cos/sin per voice and per sample.
+        let mut unison_ratio = [1.0f32; WAVETABLE_UNISON_MAX];
+        let mut unison_left = [0.0f32; WAVETABLE_UNISON_MAX];
+        let mut unison_right = [0.0f32; WAVETABLE_UNISON_MAX];
+        for index in 0..unison {
+            let x = if unison > 1 {
+                (index as f32 / (unison - 1) as f32) * 2.0 - 1.0
+            } else {
+                0.0
+            };
+            unison_ratio[index] = 2.0f32.powf(x * detune / 12.0);
+            let oscillator_pan = (pan + x * spread_x).clamp(-1.0, 1.0);
+            let angle = (oscillator_pan + 1.0) * std::f32::consts::FRAC_PI_4;
+            unison_left[index] = angle.cos();
+            unison_right[index] = angle.sin();
+        }
 
         let Some(output_bus) = context.outputs.first_mut() else {
             return true;
@@ -10009,31 +10021,24 @@ impl BuiltinModule for WavetableModule {
                     + pitch
                     + octave * 12.0
                     + self.pitch_bend[usize::from(voice.channel & 0x0F)];
+                let base_freq = 440.0 * 2.0f32.powf(base_semis / 12.0);
+                let velocity_factor = 1.0 - amp_runtime.velocity_amount
+                    + amp_runtime.velocity_amount * voice.velocity;
+                let gain = voice.envelope
+                    * velocity_factor
+                    * level
+                    * unison_gain
+                    * amp_runtime.gain;
                 for index in 0..unison {
-                    let x = if unison > 1 {
-                        (index as f32 / (unison - 1) as f32) * 2.0 - 1.0
-                    } else {
-                        0.0
-                    };
-                    let semis = base_semis + x * detune;
-                    let freq = 440.0 * 2.0f32.powf(semis / 12.0);
+                    let freq = base_freq * unison_ratio[index];
                     let phase_inc = (freq / sample_rate).clamp(0.0, 0.49);
                     let offset = phase_offset + phase_spread * voice.phase_seeds[index];
                     let read_phase = voice.phases[index] + offset;
                     let table_sample = self.table.sample(read_phase, wt_position);
                     voice.phases[index] = (voice.phases[index] + phase_inc).fract();
-                    let oscillator_pan = (pan + x * spread_x).clamp(-1.0, 1.0);
-                    let angle = (oscillator_pan + 1.0) * std::f32::consts::FRAC_PI_4;
-                    let velocity_factor = 1.0 - amp_runtime.velocity_amount
-                        + amp_runtime.velocity_amount * voice.velocity;
-                    let gain = voice.envelope
-                        * velocity_factor
-                        * level
-                        * unison_gain
-                        * amp_runtime.gain;
                     let amplitude = table_sample * gain;
-                    out_left += amplitude * angle.cos();
-                    out_right += amplitude * angle.sin();
+                    out_left += amplitude * unison_left[index];
+                    out_right += amplitude * unison_right[index];
                 }
             }
             if let Some(slot) = left.get_mut(sample) {
@@ -10164,7 +10169,6 @@ const OSCILLATOR_UNISON_MAX: usize = 16;
 struct OscillatorModule {
     control: Arc<ModuleControl>,
     table: Wavetable,
-    sample_rate: f64,
     phases: [f32; OSCILLATOR_UNISON_MAX],
     phase_seeds: [f32; OSCILLATOR_UNISON_MAX],
     rng: u64,
@@ -10184,7 +10188,6 @@ impl OscillatorModule {
         let mut module = Self {
             control,
             table: oscillator_wavetable(),
-            sample_rate: 48_000.0,
             phases: [0.0; OSCILLATOR_UNISON_MAX],
             phase_seeds: [0.0; OSCILLATOR_UNISON_MAX],
             rng: 0x9E37_79B9_7F4A_7C15,
@@ -10315,7 +10318,6 @@ impl BuiltinModule for OscillatorModule {
 
     fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
         validate_configure(sample_rate, max_block_size)?;
-        self.sample_rate = sample_rate;
         self.phases = [0.0; OSCILLATOR_UNISON_MAX];
         self.current_semis = 0.0;
         self.target_semis = 0.0;
@@ -10410,6 +10412,23 @@ impl BuiltinModule for OscillatorModule {
         } else {
             0.0
         };
+        // Unison frequency ratios and pan gains depend only on block-constant parameters:
+        // precompute them once instead of calling powf/cos/sin per unison voice and per sample.
+        let mut unison_ratio = [1.0f32; OSCILLATOR_UNISON_MAX];
+        let mut unison_left = [0.0f32; OSCILLATOR_UNISON_MAX];
+        let mut unison_right = [0.0f32; OSCILLATOR_UNISON_MAX];
+        for index in 0..unison {
+            let x = if unison > 1 {
+                (index as f32 / (unison - 1) as f32) * 2.0 - 1.0
+            } else {
+                0.0
+            };
+            unison_ratio[index] = 2.0f32.powf(x * detune / 12.0);
+            let oscillator_pan = (pan + x * spread_x).clamp(-1.0, 1.0);
+            let angle = (oscillator_pan + 1.0) * std::f32::consts::FRAC_PI_4;
+            unison_left[index] = angle.cos();
+            unison_right[index] = angle.sin();
+        }
 
         let Some(output_bus) = context.outputs.first_mut() else {
             return true;
@@ -10436,6 +10455,8 @@ impl BuiltinModule for OscillatorModule {
         let mut event_index = 0usize;
         let mut last_phase = self.phases[0];
         let mut last_frequency = 440.0f32 * 2.0f32.powf(self.current_semis / 12.0);
+        let mut cached_semis = f32::NAN;
+        let mut cached_base_freq = 440.0f32;
         for sample in 0..n {
             while event_index < events.len() && events[event_index].offset() as usize <= sample {
                 match events[event_index] {
@@ -10530,40 +10551,39 @@ impl BuiltinModule for OscillatorModule {
             let velocity_factor =
                 1.0 - velocity_amount + velocity_amount * self.velocity.clamp(0.0, 1.0);
             let gain = self.envelope * velocity_factor * level * unison_gain * amp_runtime.gain;
+            let base_freq = if !cached_semis.is_finite() || (semis - cached_semis).abs() > 1e-6 {
+                cached_semis = semis;
+                cached_base_freq = 440.0 * 2.0f32.powf(semis / 12.0);
+                cached_base_freq
+            } else {
+                cached_base_freq
+            };
+            let fm_ratio = 1.0 + modulator * fm_depth * 4.0;
+            let pm_offset = if fm_mode == 0 {
+                modulator * fm_depth * 2.0
+            } else {
+                0.0
+            };
             let mut out_left = 0.0f32;
             let mut out_right = 0.0f32;
             for index in 0..unison {
-                let x = if unison > 1 {
-                    (index as f32 / (unison - 1) as f32) * 2.0 - 1.0
-                } else {
-                    0.0
-                };
-                let voice_semis = semis + x * detune;
-                let base_freq = 440.0 * 2.0f32.powf(voice_semis / 12.0);
+                let voice_freq = base_freq * unison_ratio[index];
                 let frequency = if fm_mode == 1 {
-                    (base_freq * (1.0 + modulator * fm_depth * 4.0)).max(0.0)
+                    (voice_freq * fm_ratio).max(0.0)
                 } else {
-                    base_freq
+                    voice_freq
                 };
                 let offset = phase_offset + phase_spread * self.phase_seeds[index];
-                let read_phase = self.phases[index]
-                    + offset
-                    + if fm_mode == 0 {
-                        modulator * fm_depth * 2.0
-                    } else {
-                        0.0
-                    };
+                let read_phase = self.phases[index] + offset + pm_offset;
                 let value = oscillator_lookup(&self.table, waveform, read_phase);
                 self.phases[index] =
                     (self.phases[index] + (frequency / sample_rate).clamp(0.0, 0.49)).fract();
                 if index == 0 {
                     last_frequency = frequency;
                 }
-                let oscillator_pan = (pan + x * spread_x).clamp(-1.0, 1.0);
-                let angle = (oscillator_pan + 1.0) * std::f32::consts::FRAC_PI_4;
                 let amplitude = value * gain;
-                out_left += amplitude * angle.cos();
-                out_right += amplitude * angle.sin();
+                out_left += amplitude * unison_left[index];
+                out_right += amplitude * unison_right[index];
             }
             last_phase = (self.phases[0] + phase_offset).rem_euclid(1.0);
             if let Some(slot) = left.get_mut(sample) {
@@ -11432,6 +11452,9 @@ impl BuiltinModule for FmSynthModule {
 // ---------------------------------------------------------------------------------------------
 
 const SAMPLER_MAX_VOICES: usize = 8;
+/// Upper bound on the host maximum block size accepted by the Sampler. Each voice preallocates
+/// a 16x-interleaved Stretch input buffer, so 16384 already reserves ~20 MiB across 8 voices.
+const SAMPLER_MAX_BLOCK_SIZE: usize = 16384;
 /// Minimum and maximum of the logarithmic Varispeed and Time stretch multipliers.
 const SAMPLER_RATIO_MIN: f32 = 0.25;
 const SAMPLER_RATIO_MAX: f32 = 4.0;
@@ -11779,14 +11802,15 @@ const SAMPLER_MONO_HELD_NOTES: usize = 16;
 struct SamplerModule {
     control: Arc<ModuleControl>,
     samples: [Arc<SampleBuffer>; SAMPLER_SAMPLE_SLOTS],
-    sample_rate: f64,
     max_block_size: usize,
+    /// Input + output latency of the Signalsmith Stretch engine (samples), reported to the
+    /// graph for delay compensation while time stretch is enabled.
+    stretch_latency_samples: u32,
     voices: [SamplerVoice; SAMPLER_MAX_VOICES],
     next_age: u64,
     pitch_bend: f32,
     mono_started: bool,
     mono_note_started: bool,
-    mono_key: u8,
     mono_held: [u8; SAMPLER_MONO_HELD_NOTES],
     mono_held_len: usize,
     round_robin_cursor: usize,
@@ -11802,14 +11826,13 @@ impl SamplerModule {
         Self {
             control,
             samples,
-            sample_rate: 48_000.0,
             max_block_size: 2048,
+            stretch_latency_samples: 0,
             voices: std::array::from_fn(|_| SamplerVoice::inactive(48_000.0, 2048)),
             next_age: 1,
             pitch_bend: 0.0,
             mono_started: false,
             mono_note_started: false,
-            mono_key: 60,
             mono_held: [0; SAMPLER_MONO_HELD_NOTES],
             mono_held_len: 0,
             round_robin_cursor: 0,
@@ -12009,7 +12032,6 @@ impl SamplerModule {
                         self.mono_note_started && overlapping && rt.glide_mode != 0;
                     if should_glide {
                         if let Some(index) = self.glide_voice_index() {
-                            self.mono_key = key;
                             self.mono_started = true;
                             let velocity = if velocity.is_finite() {
                                 velocity.clamp(0.0, 1.0)
@@ -12030,7 +12052,6 @@ impl SamplerModule {
                             return;
                         }
                     }
-                    self.mono_key = key;
                     self.mono_started = true;
                     self.mono_note_started = true;
                     self.fade_out_mono_voices();
@@ -12060,7 +12081,6 @@ impl SamplerModule {
                     {
                         let last = self.mono_held[self.mono_held_len - 1];
                         if let Some(index) = self.glide_voice_index() {
-                            self.mono_key = last;
                             let voice = &mut self.voices[index];
                             voice.key = last;
                             voice.channel = channel;
@@ -12203,14 +12223,28 @@ impl BuiltinModule for SamplerModule {
 
     fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
         validate_configure(sample_rate, max_block_size)?;
-        self.sample_rate = sample_rate;
+        if max_block_size > SAMPLER_MAX_BLOCK_SIZE {
+            return Err(HostError::InvalidState(
+                "Sampler maximum block size is too large (maximum 16384)",
+            ));
+        }
         self.max_block_size = max_block_size;
         self.voices = std::array::from_fn(|_| SamplerVoice::inactive(sample_rate, max_block_size));
+        self.stretch_latency_samples = self
+            .voices
+            .first()
+            .map(|voice| {
+                voice
+                    .stretch
+                    .input_latency()
+                    .saturating_add(voice.stretch.output_latency())
+                    .min(u32::MAX as usize) as u32
+            })
+            .unwrap_or(0);
         self.next_age = 1;
         self.pitch_bend = 0.0;
         self.mono_started = false;
         self.mono_note_started = false;
-        self.mono_key = 60;
         self.mono_held_len = 0;
         self.round_robin_cursor = 0;
         self.rng = 0x9E37_79B9_7F4A_7C15;
@@ -12218,6 +12252,14 @@ impl BuiltinModule for SamplerModule {
         self.recorder = configure_module_recorder(&self.control, sample_rate);
         self.control.set_phase(0.0);
         Ok(())
+    }
+
+    fn latency_samples(&self) -> u32 {
+        if self.control.parameter(7) >= 0.5 {
+            self.stretch_latency_samples
+        } else {
+            0
+        }
     }
 
     fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
@@ -12276,15 +12318,8 @@ impl BuiltinModule for SamplerModule {
         } else {
             1.0
         };
-        let stretch_glide_coeff = if glide_mode != 0 && glide_time > 0.00001 {
-            1.0 - (-(n as f32) / (glide_time * sample_rate_f32)).exp()
-        } else {
-            1.0
-        };
         let smooth_time = crossfade_sec.max(0.002);
         let velocity_coeff = 1.0 - (-1.0 / (smooth_time * sample_rate_f32)).exp();
-        let stretch_velocity_coeff =
-            1.0 - (-(n as f32) / (smooth_time * sample_rate_f32)).exp();
         let rt = SamplerRuntime {
             one_shot,
             adsr,
@@ -12352,141 +12387,178 @@ impl BuiltinModule for SamplerModule {
         // Free-running monophonic mode starts on the first processed block.
         if mono && !self.mono_started {
             self.mono_started = true;
-            self.mono_key = root.round().clamp(0.0, 127.0) as u8;
-            self.start_voice(self.mono_key, 0, 1.0, &rt, rt.direction == 1);
+            let mono_key = root.round().clamp(0.0, 127.0) as u8;
+            self.start_voice(mono_key, 0, 1.0, &rt, rt.direction == 1);
         }
 
         if timestretch {
-            // Stretch engines render whole blocks: apply every MIDI event of the block first.
-            for event in events {
-                self.handle_event(*event, &rt);
-            }
+            // The Stretch engine renders whole segments: split the block at MIDI event offsets so
+            // note-ons/offs and pitch bends take effect at their exact sample offset instead of
+            // being quantized to the block start.
             let max_input_frames = self.voices[0].stretch_input.len() / 2;
-            let pitch_bend = self.pitch_bend * 2.0;
-            for voice in &mut self.voices {
-                if !voice.active {
-                    continue;
+            let mut event_index = 0usize;
+            let mut seg_start = 0usize;
+            while seg_start < n {
+                while event_index < events.len()
+                    && (events[event_index].offset() as usize) <= seg_start
+                {
+                    self.handle_event(events[event_index], &rt);
+                    event_index += 1;
                 }
-                let Some(sample) = self.samples.get(voice.sample_index) else {
-                    voice.active = false;
-                    continue;
-                };
-                let sample_ratio = sample.sample_rate() / sample_rate;
-                let tail = voice.finished;
-                let input_frames = if tail {
-                    // Flush the Stretch engine with a 1:1 block of silence.
-                    n.clamp(1, max_input_frames)
+                let mut seg_end = n;
+                if event_index < events.len() {
+                    let next_offset = events[event_index].offset() as usize;
+                    if next_offset < seg_end {
+                        seg_end = next_offset.max(seg_start + 1);
+                    }
+                }
+                let seg_len = seg_end - seg_start;
+                let seg_glide_coeff = if rt.glide_mode != 0 && glide_time > 0.00001 {
+                    1.0 - (-(seg_len as f32) / (glide_time * sample_rate_f32)).exp()
                 } else {
-                    ((n as f32 * rt.varispeed / rt.stretch).ceil() as usize)
-                        .clamp(1, max_input_frames)
+                    1.0
                 };
-                let loop_xfade = crossfade_source_frames(&rt, sample_rate, sample_ratio);
-                for frame in 0..input_frames {
-                    if !voice.finished {
-                        let (l, r) =
-                            read_voice_sample(sample, voice, &rt, sample_rate, sample_ratio);
-                        voice.stretch_input[frame * 2] = l;
-                        voice.stretch_input[frame * 2 + 1] = r;
-                        let finished = Self::advance_source(
-                            &mut voice.position,
-                            &mut voice.ping_dir,
-                            sample_ratio,
-                            voice.bounds,
-                            loop_xfade,
-                            &rt,
-                        );
-                        if finished {
-                            voice.finished = true;
-                            // Flush the Stretch engine for a sample budget tied to its window
-                            // instead of a fixed number of blocks (which truncated the tail at
-                            // small host block sizes).
-                            voice.tail_output_frames = voice
-                                .stretch
-                                .output_latency()
-                                .saturating_mul(2)
-                                .max(8192);
-                            for rest in frame + 1..input_frames {
-                                voice.stretch_input[rest * 2] = 0.0;
-                                voice.stretch_input[rest * 2 + 1] = 0.0;
+                let seg_velocity_coeff =
+                    1.0 - (-(seg_len as f32) / (smooth_time * sample_rate_f32)).exp();
+                let pitch_bend = self.pitch_bend * 2.0;
+                let left_part = &mut left[seg_start..seg_end];
+                let mut right_part = right
+                    .as_deref_mut()
+                    .map(|buffer| &mut buffer[seg_start..seg_end]);
+                for voice in &mut self.voices {
+                    if !voice.active {
+                        continue;
+                    }
+                    let Some(sample) = self.samples.get(voice.sample_index) else {
+                        voice.active = false;
+                        continue;
+                    };
+                    let sample_ratio = sample.sample_rate() / sample_rate;
+                    let tail = voice.finished;
+                    let input_frames = if tail {
+                        // Flush the Stretch engine with a 1:1 segment of silence.
+                        seg_len.clamp(1, max_input_frames)
+                    } else {
+                        ((seg_len as f32 * rt.varispeed / rt.stretch).ceil() as usize)
+                            .clamp(1, max_input_frames)
+                    };
+                    let loop_xfade = crossfade_source_frames(&rt, sample_rate, sample_ratio);
+                    for frame in 0..input_frames {
+                        if !voice.finished {
+                            let (l, r) =
+                                read_voice_sample(sample, voice, &rt, sample_rate, sample_ratio);
+                            voice.stretch_input[frame * 2] = l;
+                            voice.stretch_input[frame * 2 + 1] = r;
+                            let finished = Self::advance_source(
+                                &mut voice.position,
+                                &mut voice.ping_dir,
+                                sample_ratio,
+                                voice.bounds,
+                                loop_xfade,
+                                &rt,
+                            );
+                            if finished {
+                                voice.finished = true;
+                                // Flush the Stretch engine for a sample budget tied to its window
+                                // instead of a fixed number of blocks (which truncated the tail
+                                // at small host block sizes).
+                                voice.tail_output_frames = voice
+                                    .stretch
+                                    .output_latency()
+                                    .saturating_mul(2)
+                                    .max(8192);
+                                for rest in frame + 1..input_frames {
+                                    voice.stretch_input[rest * 2] = 0.0;
+                                    voice.stretch_input[rest * 2 + 1] = 0.0;
+                                }
+                                break;
                             }
-                            break;
                         }
                     }
-                }
-                if tail {
-                    for slot in voice.stretch_input[..input_frames * 2].iter_mut() {
-                        *slot = 0.0;
-                    }
-                }
-                if voice.current_key != voice.target_key {
-                    voice.current_key +=
-                        (voice.target_key - voice.current_key) * stretch_glide_coeff;
-                    if (voice.target_key - voice.current_key).abs() < 0.0001 {
-                        voice.current_key = voice.target_key;
-                    }
-                }
-                if voice.velocity != voice.target_velocity {
-                    voice.velocity +=
-                        (voice.target_velocity - voice.velocity) * stretch_velocity_coeff;
-                    if (voice.target_velocity - voice.velocity).abs() < 0.0001 {
-                        voice.velocity = voice.target_velocity;
-                    }
-                }
-                let semis = voice.current_key - rt.root
-                    + rt.pitch_semis
-                    + rt.finetune_semis
-                    + pitch_bend;
-                voice
-                    .stretch
-                    .set_transpose_factor_semitones(semis, None);
-                let process_input = input_frames.max(1);
-                voice
-                    .stretch
-                    .process(
-                        &voice.stretch_input[..process_input * 2],
-                        &mut voice.stretch_output[..n * 2],
-                    );
-                let base_gain = rt.level * voice.velocity;
-                let mut adsr_silent = false;
-                for frame in 0..n {
-                    if voice.releasing {
-                        voice.release_gain = (voice.release_gain - release_step).max(0.0);
-                    }
-                    if rt.adsr {
-                        // Advance the envelope per output sample so short releases stay smooth
-                        // even though the stretch engine renders whole blocks.
-                        advance_adsr(voice, adsr_runtime, sample_rate_f32, 1.0);
-                        if voice.adsr_level <= 0.0 {
-                            adsr_silent = true;
-                            break;
+                    if tail {
+                        for slot in voice.stretch_input[..input_frames * 2].iter_mut() {
+                            *slot = 0.0;
                         }
                     }
-                    let fade = voice.release_gain;
-                    let gain = base_gain * voice.adsr_level;
-                    let l = voice.stretch_output[frame * 2] * gain * fade * rt.pan_left;
-                    let r = voice.stretch_output[frame * 2 + 1] * gain * fade * rt.pan_right;
-                    if let Some(slot) = left.get_mut(frame) {
-                        *slot = module_sanitize(*slot + l);
-                    }
-                    if let Some(buffer) = right.as_deref_mut() {
-                        if let Some(slot) = buffer.get_mut(frame) {
-                            *slot = module_sanitize(*slot + r);
+                    if voice.current_key != voice.target_key {
+                        voice.current_key +=
+                            (voice.target_key - voice.current_key) * seg_glide_coeff;
+                        if (voice.target_key - voice.current_key).abs() < 0.0001 {
+                            voice.current_key = voice.target_key;
                         }
                     }
-                }
-                if adsr_silent {
-                    voice.active = false;
-                    continue;
-                }
-                if voice.finished && !voice.releasing {
-                    voice.tail_output_frames = voice.tail_output_frames.saturating_sub(n);
-                    if voice.tail_output_frames == 0 {
+                    if voice.velocity != voice.target_velocity {
+                        voice.velocity +=
+                            (voice.target_velocity - voice.velocity) * seg_velocity_coeff;
+                        if (voice.target_velocity - voice.velocity).abs() < 0.0001 {
+                            voice.velocity = voice.target_velocity;
+                        }
+                    }
+                    let semis = voice.current_key - rt.root
+                        + rt.pitch_semis
+                        + rt.finetune_semis
+                        + pitch_bend;
+                    voice
+                        .stretch
+                        .set_transpose_factor_semitones(semis, None);
+                    let process_input = input_frames.max(1);
+                    voice
+                        .stretch
+                        .process(
+                            &voice.stretch_input[..process_input * 2],
+                            &mut voice.stretch_output[..seg_len * 2],
+                        );
+                    let base_gain = rt.level * voice.velocity;
+                    let mut adsr_silent = false;
+                    for frame in 0..seg_len {
+                        if voice.releasing {
+                            voice.release_gain = (voice.release_gain - release_step).max(0.0);
+                        }
+                        if rt.adsr {
+                            // Advance the envelope per output sample so short releases stay
+                            // smooth even though the stretch engine renders whole segments.
+                            advance_adsr(voice, adsr_runtime, sample_rate_f32, 1.0);
+                            if voice.adsr_level <= 0.0 {
+                                adsr_silent = true;
+                                break;
+                            }
+                        }
+                        let fade = voice.release_gain;
+                        let gain = base_gain * voice.adsr_level;
+                        let l = voice.stretch_output[frame * 2] * gain * fade * rt.pan_left;
+                        let r =
+                            voice.stretch_output[frame * 2 + 1] * gain * fade * rt.pan_right;
+                        if let Some(slot) = left_part.get_mut(frame) {
+                            *slot = module_sanitize(*slot + l);
+                        }
+                        if let Some(buffer) = right_part.as_deref_mut() {
+                            if let Some(slot) = buffer.get_mut(frame) {
+                                *slot = module_sanitize(*slot + r);
+                            }
+                        }
+                    }
+                    if adsr_silent {
+                        voice.active = false;
+                        continue;
+                    }
+                    if voice.finished && !voice.releasing {
+                        voice.tail_output_frames =
+                            voice.tail_output_frames.saturating_sub(seg_len);
+                        if voice.tail_output_frames == 0 {
+                            voice.active = false;
+                        }
+                    }
+                    if voice.releasing && voice.release_gain <= 0.0 {
                         voice.active = false;
                     }
                 }
-                if voice.releasing && voice.release_gain <= 0.0 {
-                    voice.active = false;
-                }
+                seg_start = seg_end;
+            }
+            // Events at or past the end of the block still update voice state for the next block
+            // (matching the previous all-events-first behaviour without quantizing this block).
+            while event_index < events.len() {
+                self.handle_event(events[event_index], &rt);
+                event_index += 1;
             }
             let mut newest_age = 0u64;
             let mut last_phase = 0.0f32;
@@ -12720,6 +12792,11 @@ struct GranularRuntime {
     size_sec: f32,
     spawn_rate_hz: f32,
     sync_grid_hz: Option<f32>,
+    sync_beats: Option<f32>,
+    attack_step: f32,
+    decay_step: f32,
+    release_samples: f32,
+    sustain: f32,
     position_scatter: f32,
     pitch_semis: f32,
     pitch_scatter: f32,
@@ -12733,52 +12810,38 @@ struct GranularRuntime {
     region_frames: usize,
     velocity_sensitivity: f32,
     width: f32,
-    amp_attack_sec: f32,
-    amp_decay_sec: f32,
-    amp_sustain: f32,
-    amp_release_sec: f32,
 }
 
 /// Advances the per-note amplitude ADSR envelope by one output sample. Release starts when the
 /// note is no longer held; the note stays active until the release ramp reaches silence so its
 /// grains can keep sounding during the release.
-fn advance_granular_envelope(
-    note: &mut GranularNote,
-    rt: &GranularRuntime,
-    sample_rate: f32,
-) {
+fn advance_granular_envelope(note: &mut GranularNote, rt: &GranularRuntime) {
     if !note.active {
         return;
     }
     if !note.held && note.envelope_stage != GRANULAR_ENV_RELEASE && note.envelope_stage != 0 {
         note.envelope_stage = GRANULAR_ENV_RELEASE;
-        let release_samples = (rt.amp_release_sec.max(0.001) * sample_rate).max(1.0);
-        note.release_step = note.envelope_level / release_samples;
+        note.release_step = note.envelope_level / rt.release_samples;
     }
     match note.envelope_stage {
         GRANULAR_ENV_ATTACK => {
-            let attack_samples = (rt.amp_attack_sec.max(0.001) * sample_rate).max(1.0);
-            note.envelope_level += 1.0 / attack_samples;
+            note.envelope_level += rt.attack_step;
             if note.envelope_level >= 1.0 {
                 note.envelope_level = 1.0;
                 note.envelope_stage = GRANULAR_ENV_DECAY;
             }
         }
         GRANULAR_ENV_DECAY => {
-            let decay_samples = (rt.amp_decay_sec.max(0.001) * sample_rate).max(1.0);
-            let sustain = rt.amp_sustain.clamp(0.0, 1.0);
-            let step = (1.0 - sustain).max(0.0) / decay_samples;
-            note.envelope_level -= step;
-            if note.envelope_level <= sustain {
-                note.envelope_level = sustain;
+            note.envelope_level -= rt.decay_step;
+            if note.envelope_level <= rt.sustain {
+                note.envelope_level = rt.sustain;
                 note.envelope_stage = GRANULAR_ENV_SUSTAIN;
             }
         }
         GRANULAR_ENV_SUSTAIN => {
-            let sustain = rt.amp_sustain.clamp(0.0, 1.0);
-            note.envelope_level += (sustain - note.envelope_level) * 0.005;
-            if (sustain - note.envelope_level).abs() < 1e-4 {
-                note.envelope_level = sustain;
+            note.envelope_level += (rt.sustain - note.envelope_level) * 0.005;
+            if (rt.sustain - note.envelope_level).abs() < 1e-4 {
+                note.envelope_level = rt.sustain;
             }
         }
         GRANULAR_ENV_RELEASE => {
@@ -13082,7 +13145,8 @@ impl BuiltinModule for GranularModule {
         let loop_end = (granular_plain(16) / 100.0).clamp(0.0, 1.0);
         let grain_sync_mode = granular_plain(17).round().max(0.0) as usize;
         let sync_grid_hz = granular_sync_grid_hz(grain_sync_mode, context.transport.tempo);
-        let spawn_rate_hz = grain_rate_hz.max(sync_grid_hz.unwrap_or(0.0));
+        let sync_beats = granular_sync_beats(grain_sync_mode);
+        let spawn_rate_hz = sync_grid_hz.unwrap_or(grain_rate_hz);
         let velocity_sensitivity = (granular_plain(18) / 100.0).clamp(0.0, 1.0);
         let width = (granular_plain(19) / 100.0).clamp(0.0, 2.0);
         let amp_attack_sec = (granular_plain(20) / 1000.0).clamp(0.001, 5.0);
@@ -13095,6 +13159,9 @@ impl BuiltinModule for GranularModule {
         let total_frames = self.sample.frames();
         let (region_start, region_frames) = if total_frames == 0 {
             (0usize, 0usize)
+        } else if (loop_end - loop_start).abs() < 1e-6 {
+            // Equal loop points mean the whole sample (instead of collapsing to one frame).
+            (0usize, total_frames)
         } else {
             let (a, b) = if loop_start <= loop_end {
                 (loop_start, loop_end)
@@ -13136,10 +13203,19 @@ impl BuiltinModule for GranularModule {
             .first()
             .map(|buffer| buffer.as_slice())
             .unwrap_or(&[]);
+        let attack_step = 1.0 / (amp_attack_sec.max(0.001) * sample_rate_f32).max(1.0);
+        let decay_step = (1.0 - amp_sustain).max(0.0)
+            / (amp_decay_sec.max(0.001) * sample_rate_f32).max(1.0);
+        let release_samples = (amp_release_sec.max(0.001) * sample_rate_f32).max(1.0);
         let rt = GranularRuntime {
             size_sec,
             spawn_rate_hz,
             sync_grid_hz,
+            sync_beats,
+            attack_step,
+            decay_step,
+            release_samples,
+            sustain: amp_sustain,
             position_scatter,
             pitch_semis,
             pitch_scatter,
@@ -13153,12 +13229,28 @@ impl BuiltinModule for GranularModule {
             region_frames,
             velocity_sensitivity,
             width,
-            amp_attack_sec,
-            amp_decay_sec,
-            amp_sustain,
-            amp_release_sec,
         };
-        let spawn_increment = grain_rate_hz / sample_rate_f32;
+        // In sync mode grain spawning is driven only by the transport-aligned grid triggers;
+        // in Free mode by the Hz grain rate.
+        let spawn_increment = if rt.sync_grid_hz.is_some() {
+            0.0
+        } else {
+            grain_rate_hz / sample_rate_f32
+        };
+        if rt.sync_grid_hz.is_some() {
+            // Anchor the grid phase on the DAW transport position at the start of each block so
+            // triggers stay aligned across seeks/tempo changes and stop when transport is idle.
+            self.sync_phase = if context.transport.playing {
+                rt.sync_beats
+                    .map(|beats| {
+                        (context.transport.pos_beats / f64::from(beats.max(0.001)))
+                            .rem_euclid(1.0) as f32
+                    })
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+        }
         let mut event_index = 0usize;
         for index in 0..n {
             while event_index < events.len() && events[event_index].offset() as usize <= index {
@@ -13167,14 +13259,18 @@ impl BuiltinModule for GranularModule {
             }
             for note in &mut self.notes {
                 if note.active {
-                    advance_granular_envelope(note, &rt, sample_rate_f32);
+                    advance_granular_envelope(note, &rt);
                 }
             }
             let sync_trigger = if let Some(grid_hz) = rt.sync_grid_hz {
-                self.sync_phase += grid_hz / sample_rate_f32;
-                if self.sync_phase >= 1.0 {
-                    self.sync_phase -= self.sync_phase.floor();
-                    true
+                if context.transport.playing {
+                    self.sync_phase += grid_hz / sample_rate_f32;
+                    if self.sync_phase >= 1.0 {
+                        self.sync_phase -= self.sync_phase.floor();
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -13242,10 +13338,18 @@ impl BuiltinModule for GranularModule {
                     };
                     let t = grain.progress / grain.length;
                     let window = 0.5 * (1.0 - (std::f32::consts::TAU * t).cos());
-                    let local = grain.position.rem_euclid(rt.region_frames as f32);
-                    let read_position = rt.region_start as f64 + f64::from(local);
-                    let l = self.sample.sample_wrapped_f64(0, read_position);
-                    let r = self.sample.sample_wrapped_f64(1, read_position);
+                    let l = self.sample.sample_region_wrapped(
+                        0,
+                        rt.region_start,
+                        rt.region_frames,
+                        f64::from(grain.position),
+                    );
+                    let r = self.sample.sample_region_wrapped(
+                        1,
+                        rt.region_start,
+                        rt.region_frames,
+                        f64::from(grain.position),
+                    );
                     let amp = window * grain.amplitude * note_env;
                     out_left += l * amp * grain.gain_left;
                     out_right += r * amp * grain.gain_right;
@@ -17725,6 +17829,63 @@ mod tests {
         assert!(
             module.notes.iter().all(|note| !note.active),
             "released note must finish its envelope"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn sampler_reports_stretch_latency_and_rejects_huge_blocks() {
+        let state = ModuleState::default_for(ModuleKind::Sampler);
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut sampler = create_builtin_module(ModuleKind::Sampler, Arc::clone(&control));
+        sampler.configure(48_000.0, 256).expect("configure");
+        assert_eq!(sampler.latency_samples(), 0, "no stretch latency when disabled");
+        control.set_parameter(7, 1.0);
+        let latency = sampler.latency_samples();
+        assert!(
+            latency > 0,
+            "enabling time stretch must report the Stretch engine latency"
+        );
+        assert!(
+            sampler.configure(48_000.0, 1 << 20).is_err(),
+            "the Sampler must reject a maximum block size that would exhaust memory"
+        );
+        assert!(sampler.configure(48_000.0, 4096).is_ok());
+    }
+
+    #[test]
+    fn sampler_timestretch_applies_midi_at_its_sample_offset() {
+        let path = write_test_sample("sampler_stretch_offset", 9_600);
+        let mut state = ModuleState::default_for(ModuleKind::Sampler);
+        state.sample = path.to_string_lossy().into_owned();
+        state.set_parameter(7, 1.0); // time stretch enabled
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut sampler = create_builtin_module(ModuleKind::Sampler, Arc::clone(&control));
+        sampler.configure(48_000.0, 512).expect("configure");
+        let params = state.params.clone();
+        let late_note = vec![vec![MidiEvent::NoteOn {
+            offset: 400,
+            channel: 0,
+            key: 60,
+            velocity: 1.0,
+            note_id: None,
+        }]];
+        let (first, _) = stereo_block(&mut *sampler, &params, &late_note, 512);
+        let early_peak = first[..400]
+            .iter()
+            .fold(0.0f32, |max, value| max.max(value.abs()));
+        assert!(
+            early_peak < 1e-4,
+            "a note-on at offset 400 must stay silent before its offset, got peak {early_peak}"
+        );
+        let mut later_peak = 0.0f32;
+        for _ in 0..8 {
+            let (left, _) = stereo_block(&mut *sampler, &params, &[], 512);
+            later_peak = later_peak.max(peak_of(&left));
+        }
+        assert!(
+            later_peak > 0.01,
+            "the delayed note must sound in the following blocks, got {later_peak}"
         );
         let _ = std::fs::remove_file(path);
     }

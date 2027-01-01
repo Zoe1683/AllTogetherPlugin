@@ -1328,6 +1328,7 @@ impl Graph {
                     let module = modules
                         .remove(&node.id)
                         .ok_or(GraphError::MissingModuleProcessor(node.id))?;
+                    node_latency = module.latency_samples().min(MAX_LATENCY_SAMPLES);
                     let control = module.control();
                     let host_bindings = module_host_bindings
                         .get(&node.id)

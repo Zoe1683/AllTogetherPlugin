@@ -4619,6 +4619,13 @@ impl Loader {
                     status.error = None;
                 });
                 self.persist_plan();
+                if kind == ModuleKind::Sampler && parameter == 7 {
+                    // Toggling time stretch changes the Sampler latency (Stretch engine input +
+                    // output latency): recompile so the graph reports the new delay compensation.
+                    if let Err(message) = self.rebuild(false, true) {
+                        self.report_error(message);
+                    }
+                }
             }
             LoaderCommand::SetSequencerStep {
                 node,
