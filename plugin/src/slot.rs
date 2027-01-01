@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -89,10 +89,13 @@ pub const MACRO_COLOR_PALETTE: [[u8; 3]; 8] = [
 /// never locks.
 pub struct MacroPoolRouter {
     slots: [AtomicPtr<AtomicU32>; MACRO_POOL_COUNT],
-    /// Previous macro value atomics kept alive for the lifetime of the router: a lock-free
-    /// `store()` callback may have loaded an old slot pointer just before the loader rerouted
-    /// that slot, so the old atomic must not be freed until no callback can reach it anymore.
-    /// Only the loader thread locks this (never the audio thread or `store()`).
+    /// Number of `store()` calls currently between loading a slot pointer and finishing its
+    /// atomic write. Used by `retire()` to reclaim replaced value atomics as soon as no callback
+    /// can still hold a pointer to them.
+    active_readers: AtomicUsize,
+    /// Previous macro value atomics kept alive while a `store()` callback may still have loaded
+    /// an old slot pointer just before the loader rerouted that slot. Only the loader thread locks
+    /// this (never the audio thread or `store()`).
     retired: Mutex<Vec<Arc<AtomicU32>>>,
 }
 
@@ -100,21 +103,27 @@ impl MacroPoolRouter {
     pub fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| AtomicPtr::new(null_mut())),
+            active_readers: AtomicUsize::new(0),
             retired: Mutex::new(Vec::new()),
         }
     }
 
     /// Keeps replaced macro value atomics alive. Called on the loader thread after `route()` has
-    /// published the new pointers (off the audio thread, never called by `store()`).
+    /// published the new pointers (off the audio thread, never called by `store()`). When no
+    /// `store()` callback is in flight the retired list can be reclaimed immediately, so
+    /// repeatedly loading patches does not grow it without bound.
     fn retire(&self, values: Vec<Arc<AtomicU32>>) {
-        if values.is_empty() {
-            return;
-        }
         let mut retired = self
             .retired
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         retired.extend(values);
+        // SAFETY: readers increment `active_readers` with SeqCst before loading a slot pointer
+        // and `route()` publishes with SeqCst; seeing zero here means every callback either
+        // finished before the reroute or will load the new pointers.
+        if self.active_readers.load(Ordering::SeqCst) == 0 {
+            retired.clear();
+        }
     }
 
     /// Clears every slot (no macro is routable).
@@ -144,7 +153,7 @@ impl MacroPoolRouter {
             Some(value) => Arc::as_ptr(value) as *mut AtomicU32,
             None => null_mut(),
         };
-        entry.store(pointer, Ordering::Release);
+        entry.store(pointer, Ordering::SeqCst);
     }
 
     /// Stores a normalized value coming from a DAW macro pool parameter (or its UI) into the
@@ -153,22 +162,27 @@ impl MacroPoolRouter {
         let Some(entry) = self.slots.get(slot) else {
             return;
         };
-        let pointer = entry.load(Ordering::Acquire);
-        if pointer.is_null() {
-            return;
+        // Pairs with the SeqCst store in `route()` and the SeqCst load in `retire()`: a reader
+        // that enters before a reroute is visible in `active_readers`, so the replaced atomic
+        // stays alive until this guard is released.
+        self.active_readers.fetch_add(1, Ordering::SeqCst);
+        let pointer = entry.load(Ordering::SeqCst);
+        if !pointer.is_null() {
+            let value = if normalized.is_finite() {
+                normalized.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // SAFETY: a non-null pointer was produced by `Arc::as_ptr` for a macro value owned by
+            // the loader's current plan / compiled graph / undo history. The router keeps
+            // replaced values in `retired` until no `store()` callback is in flight, and
+            // `AtomicU32::store` is valid through a shared reference; the load above
+            // synchronizes with the SeqCst store in `route`.
+            unsafe {
+                (*pointer).store(value.to_bits(), Ordering::Release);
+            }
         }
-        let value = if normalized.is_finite() {
-            normalized.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        // SAFETY: a non-null pointer was produced by `Arc::as_ptr` for a macro value owned by the
-        // loader's current plan / compiled graph / undo history. The router is updated before an
-        // old macro value can be dropped, and `AtomicU32::store` is valid through a shared
-        // reference; the load above synchronizes with the release store in `route`.
-        unsafe {
-            (*pointer).store(value.to_bits(), Ordering::Release);
-        }
+        self.active_readers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -703,6 +717,19 @@ impl HostedParamMapping {
             .unwrap_or(f32::NAN)
     }
 
+    /// Last host value delivered for `hosted_id` in the current bindings, or NaN when the
+    /// parameter is not bound yet. Used to compute the resend mask without mutating the mapping
+    /// before a rebuild succeeds.
+    fn host_last_for(&self, hosted_id: ParamId) -> f32 {
+        for index in 0..EXPOSED_PARAMETER_COUNT {
+            let raw = self.entries[index].load(Ordering::Acquire);
+            if raw != 0 && (raw as u32) == hosted_id {
+                return self.host_last(index);
+            }
+        }
+        f32::NAN
+    }
+
     fn set_host_last(&self, index: usize, value: f32) {
         if let Some(slot) = self.host_last.get(index) {
             let value = if value.is_finite() {
@@ -729,6 +756,10 @@ impl HostedParamMapping {
     }
 }
 
+/// Maximum number of simultaneously held notes tracked per hosted plugin (16 channels x 128
+/// keys). Preallocated; overflow falls back to a full panic sweep so no note can stay stuck.
+const HELD_NOTES_CAPACITY: usize = 16 * 128;
+
 /// One note currently held by a hosted plugin, including its optional voice/note id so a panic
 /// flush can release overlapping notes on the same channel/key accurately.
 #[derive(Clone, Copy)]
@@ -736,6 +767,98 @@ struct HeldHostedNote {
     channel: u8,
     key: u8,
     note_id: Option<i32>,
+}
+
+/// Releases held notes matching a `NoteOff` (or zero-velocity `NoteOn`). A `note_id`
+/// removes the exact entry when present and otherwise falls back to an untagged note on the
+/// same channel/key, so asymmetric note ids never leave a note stuck.
+fn release_held_note(
+    active_notes: &mut Vec<HeldHostedNote>,
+    channel: u8,
+    key: u8,
+    note_id: Option<i32>,
+) {
+    match note_id {
+        Some(note_id) => {
+            let before = active_notes.len();
+            active_notes.retain(|note| {
+                !(note.channel == channel && note.key == key && note.note_id == Some(note_id))
+            });
+            if active_notes.len() == before {
+                if let Some(position) = active_notes.iter().position(|note| {
+                    note.channel == channel && note.key == key && note.note_id.is_none()
+                }) {
+                    active_notes.remove(position);
+                }
+            }
+        }
+        None => active_notes.retain(|note| !(note.channel == channel && note.key == key)),
+    }
+}
+
+/// Applies MIDI events to the preallocated held-note table without allocating. Sets
+/// `overflow` when a `NoteOn` cannot be tracked so the panic flush performs a full sweep.
+fn update_held_notes(
+    active_notes: &mut Vec<HeldHostedNote>,
+    overflow: &mut bool,
+    midi_in: &[MidiEvent],
+) {
+    if active_notes.len() > HELD_NOTES_CAPACITY {
+        // Defensive: never let a corrupted table bypass the preallocated bound.
+        active_notes.truncate(HELD_NOTES_CAPACITY);
+        *overflow = true;
+    }
+    for event in midi_in {
+        match *event {
+            MidiEvent::NoteOn {
+                channel,
+                key,
+                velocity,
+                note_id,
+                ..
+            } => {
+                let channel = channel.min(15);
+                let key = key.min(127);
+                if velocity > 0.0 {
+                    if !active_notes
+                        .iter()
+                        .any(|note| note.channel == channel && note.key == key && note.note_id == note_id)
+                    {
+                        if active_notes.len() < HELD_NOTES_CAPACITY {
+                            active_notes.push(HeldHostedNote {
+                                channel,
+                                key,
+                                note_id,
+                            });
+                        } else {
+                            // Table full (e.g. many overlapping note ids): remember to send a
+                            // full panic sweep on flush so this note cannot stay stuck.
+                            *overflow = true;
+                        }
+                    }
+                } else {
+                    release_held_note(active_notes, channel, key, note_id);
+                }
+            }
+            MidiEvent::NoteOff {
+                channel,
+                key,
+                note_id,
+                ..
+            } => {
+                release_held_note(active_notes, channel.min(15), key.min(127), note_id);
+            }
+            MidiEvent::ControlChange {
+                channel,
+                controller: 120 | 123,
+                ..
+            } => {
+                let channel = channel.min(15);
+                active_notes.retain(|note| note.channel != channel);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Mutable processing state of a hosted plugin instance. It is accessed exclusively by the audio
@@ -754,72 +877,18 @@ struct HostedPluginInner {
     panic_in_channels: Vec<Vec<f32>>,
     /// One-sample silence buffers for every output channel, used when flushing note-offs.
     panic_out_channels: Vec<Vec<f32>>,
+    /// True when a NoteOn could not be stored in the active-note table; the panic flush then
+    /// sends a full NoteOff sweep and All Notes Off for every channel.
+    notes_overflow: bool,
     input_bus_channel_counts: Vec<usize>,
     output_bus_channel_counts: Vec<usize>,
     stopped: bool,
 }
 
 impl HostedPluginInner {
-    fn release_active_note(&mut self, channel: u8, key: u8, note_id: Option<i32>) {
-        match note_id {
-            Some(note_id) => self.active_notes.retain(|note| {
-                !(note.channel == channel && note.key == key && note.note_id == Some(note_id))
-            }),
-            None => self
-                .active_notes
-                .retain(|note| !(note.channel == channel && note.key == key)),
-        }
-    }
-
     /// Updates the active-note table from the MIDI events sent to this plugin.
     fn update_active_notes(&mut self, midi_in: &[MidiEvent]) {
-        for event in midi_in {
-            match *event {
-                MidiEvent::NoteOn {
-                    channel,
-                    key,
-                    velocity,
-                    note_id,
-                    ..
-                } => {
-                    let channel = channel.min(15);
-                    let key = key.min(127);
-                    if velocity > 0.0 {
-                        if !self
-                            .active_notes
-                            .iter()
-                            .any(|note| note.channel == channel && note.key == key && note.note_id == note_id)
-                            && self.active_notes.len() < self.active_notes.capacity()
-                        {
-                            self.active_notes.push(HeldHostedNote {
-                                channel,
-                                key,
-                                note_id,
-                            });
-                        }
-                    } else {
-                        self.release_active_note(channel, key, note_id);
-                    }
-                }
-                MidiEvent::NoteOff {
-                    channel,
-                    key,
-                    note_id,
-                    ..
-                } => {
-                    self.release_active_note(channel.min(15), key.min(127), note_id);
-                }
-                MidiEvent::ControlChange {
-                    channel,
-                    controller: 120 | 123,
-                    ..
-                } => {
-                    let channel = channel.min(15);
-                    self.active_notes.retain(|note| note.channel != channel);
-                }
-                _ => {}
-            }
-        }
+        update_held_notes(&mut self.active_notes, &mut self.notes_overflow, midi_in);
     }
 
     /// Processes one graph block from `inputs` into `outputs` with the precomputed parameter
@@ -869,19 +938,40 @@ impl HostedPluginInner {
             panic_events,
             panic_in_channels,
             panic_out_channels,
+            notes_overflow,
             input_bus_channel_counts,
             output_bus_channel_counts,
             ..
         } = self;
         panic_events.clear();
         for held in active_notes.drain(..) {
-            if panic_events.len() < panic_events.capacity() {
-                panic_events.push(MidiEvent::NoteOff {
+            panic_events.push(MidiEvent::NoteOff {
+                offset: 0,
+                channel: held.channel,
+                key: held.key,
+                velocity: 0.0,
+                note_id: held.note_id,
+            });
+        }
+        if *notes_overflow {
+            *notes_overflow = false;
+            // Some notes could not be tracked: sweep every key on every channel and send All
+            // Notes Off as a safety net so nothing is left sounding.
+            for channel in 0..16u8 {
+                for key in 0..128u8 {
+                    panic_events.push(MidiEvent::NoteOff {
+                        offset: 0,
+                        channel,
+                        key,
+                        velocity: 0.0,
+                        note_id: None,
+                    });
+                }
+                panic_events.push(MidiEvent::ControlChange {
                     offset: 0,
-                    channel: held.channel,
-                    key: held.key,
-                    velocity: 0.0,
-                    note_id: held.note_id,
+                    channel,
+                    controller: 123,
+                    value: 0,
                 });
             }
         }
@@ -1034,10 +1124,11 @@ impl HostedPluginCore {
                 plugin,
                 max_block_size,
                 midi_out: Vec::with_capacity(MIDI_BLOCK_CAPACITY),
-                active_notes: Vec::with_capacity(16 * 128),
-                panic_events: Vec::with_capacity(16 * 128),
+                active_notes: Vec::with_capacity(HELD_NOTES_CAPACITY),
+                panic_events: Vec::with_capacity(HELD_NOTES_CAPACITY * 2 + 16),
                 panic_in_channels: (0..total_in).map(|_| vec![0.0f32; 1]).collect(),
                 panic_out_channels: (0..total_out).map(|_| vec![0.0f32; 1]).collect(),
+                notes_overflow: false,
                 input_bus_channel_counts,
                 output_bus_channel_counts,
                 stopped: false,
@@ -3003,22 +3094,55 @@ impl GraphPlan {
         (360.0 + column * 280.0, 70.0 + row * 250.0)
     }
 
-    fn allocate_id(&mut self) -> NodeId {
-        let id = self.next_id.clamp(3, MAX_NODE_ID);
-        self.next_id = id.saturating_add(1).min(MAX_NODE_ID);
-        id
+    /// Next free node identifier at or after `next_id` (wraps once through `3..=MAX_NODE_ID`).
+    fn next_free_id(&self) -> Option<NodeId> {
+        let start = self.next_id.clamp(3, MAX_NODE_ID);
+        let mut candidate = start;
+        loop {
+            if self.node(candidate).is_none() {
+                return Some(candidate);
+            }
+            candidate = if candidate >= MAX_NODE_ID {
+                3
+            } else {
+                candidate + 1
+            };
+            if candidate == start {
+                return None;
+            }
+        }
     }
 
-    fn allocate_macro_id(&mut self) -> MacroId {
-        let id = self.next_macro_id.max(1);
-        self.next_macro_id = id.saturating_add(1);
-        id
+    fn allocate_id(&mut self) -> Option<NodeId> {
+        let id = self.next_free_id()?;
+        self.next_id = if id >= MAX_NODE_ID { 3 } else { id + 1 };
+        Some(id)
     }
 
-    fn allocate_macro_assignment_id(&mut self) -> MacroAssignmentId {
-        let id = self.next_macro_assignment_id.max(1);
-        self.next_macro_assignment_id = id.saturating_add(1);
-        id
+    fn allocate_macro_id(&mut self) -> Option<MacroId> {
+        let mut id = self.next_macro_id.max(1);
+        loop {
+            if !self.macros.iter().any(|entry| entry.id == id) {
+                self.next_macro_id = id.checked_add(1).unwrap_or(1);
+                return Some(id);
+            }
+            id = id.checked_add(1)?;
+        }
+    }
+
+    fn allocate_macro_assignment_id(&mut self) -> Option<MacroAssignmentId> {
+        let mut id = self.next_macro_assignment_id.max(1);
+        loop {
+            if !self
+                .macro_assignments
+                .iter()
+                .any(|assignment| assignment.id == id)
+            {
+                self.next_macro_assignment_id = id.checked_add(1).unwrap_or(1);
+                return Some(id);
+            }
+            id = id.checked_add(1)?;
+        }
     }
 
     fn unique_macro_name(&self, base: &str, exclude: Option<MacroId>) -> String {
@@ -4188,10 +4312,21 @@ impl Loader {
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "Plugin".to_string());
                 let position = position.map(sanitize_position);
-                let planned_id = self.plan.next_id;
+                let Some(planned_id) = self.plan.next_free_id() else {
+                    self.report_error(tr(
+                        "Maximum number of nodes reached",
+                        "Nombre maximal de nœuds atteint",
+                    ).to_string());
+                    return;
+                };
                 self.pending_place_nodes.push(planned_id);
                 self.mutate_plan(|plan| {
-                    let id = plan.allocate_id();
+                    let Some(id) = plan.allocate_id() else {
+                        return Err(tr(
+                            "Maximum number of nodes reached",
+                            "Nombre maximal de nœuds atteint",
+                        ).to_string());
+                    };
                     let name = plan.unique_name(&stem, Some(id));
                     let position = position.unwrap_or_else(|| plan.auto_position());
                     plan.nodes.push(PlanNode {
@@ -4227,10 +4362,21 @@ impl Loader {
                     return;
                 }
                 let position = position.map(sanitize_position);
-                let planned_id = self.plan.next_id;
+                let Some(planned_id) = self.plan.next_free_id() else {
+                    self.report_error(tr(
+                        "Maximum number of nodes reached",
+                        "Nombre maximal de nœuds atteint",
+                    ).to_string());
+                    return;
+                };
                 self.pending_place_nodes.push(planned_id);
                 self.mutate_plan(|plan| {
-                    let id = plan.allocate_id();
+                    let Some(id) = plan.allocate_id() else {
+                        return Err(tr(
+                            "Maximum number of nodes reached",
+                            "Nombre maximal de nœuds atteint",
+                        ).to_string());
+                    };
                     let name = plan.unique_name(&format!("Mixer {}", plan.mixer_count() + 1), Some(id));
                     let position = position.unwrap_or_else(|| plan.auto_position());
                     plan.nodes.push(PlanNode {
@@ -4251,10 +4397,21 @@ impl Loader {
             }
             LoaderCommand::AddModule { kind, position } => {
                 let position = position.map(sanitize_position);
-                let planned_id = self.plan.next_id;
+                let Some(planned_id) = self.plan.next_free_id() else {
+                    self.report_error(tr(
+                        "Maximum number of nodes reached",
+                        "Nombre maximal de nœuds atteint",
+                    ).to_string());
+                    return;
+                };
                 self.pending_place_nodes.push(planned_id);
                 self.mutate_plan(|plan| {
-                    let id = plan.allocate_id();
+                    let Some(id) = plan.allocate_id() else {
+                        return Err(tr(
+                            "Maximum number of nodes reached",
+                            "Nombre maximal de nœuds atteint",
+                        ).to_string());
+                    };
                     let name = plan.unique_name(kind.canonical_label(), Some(id));
                     let position = position.unwrap_or_else(|| plan.auto_position());
                     plan.nodes.push(PlanNode {
@@ -4314,10 +4471,21 @@ impl Loader {
                     position: source_position,
                     bypass,
                 });
-                let planned_id = self.plan.next_id;
+                let Some(planned_id) = self.plan.next_free_id() else {
+                    self.report_error(tr(
+                        "Maximum number of nodes reached",
+                        "Nombre maximal de nœuds atteint",
+                    ).to_string());
+                    return;
+                };
                 self.pending_place_nodes.push(planned_id);
                 self.mutate_plan(move |plan| {
-                    let id = plan.allocate_id();
+                    let Some(id) = plan.allocate_id() else {
+                        return Err(tr(
+                            "Maximum number of nodes reached",
+                            "Nombre maximal de nœuds atteint",
+                        ).to_string());
+                    };
                     let name = plan.unique_copy_name(&source_name);
                     let desired = sanitize_position((
                         source_position.0 + 40.0,
@@ -4838,7 +5006,12 @@ impl Loader {
             }
             LoaderCommand::AddMacro => {
                 self.mutate_plan(|plan| {
-                    let id = plan.allocate_macro_id();
+                    let Some(id) = plan.allocate_macro_id() else {
+                        return Err(tr(
+                            "Macro identifier space exhausted",
+                            "Espace d'identifiants de macro épuisé",
+                        ).to_string());
+                    };
                     let name = plan.unique_macro_name(&format!("Macro {id}"), None);
                     let color = default_macro_color(plan.macros.len());
                     plan.macros.push(MacroDefinition::new(id, name, color, 0.0));
@@ -4982,7 +5155,12 @@ impl Loader {
                                 "This macro already has {MAX_ASSIGNMENTS_PER_MACRO} assignments (maximum {MAX_ASSIGNMENTS_PER_MACRO})", "Cette macro a déjà {MAX_ASSIGNMENTS_PER_MACRO} assignations (maximum {MAX_ASSIGNMENTS_PER_MACRO})"
                             ));
                         }
-                        let id = plan.allocate_macro_assignment_id();
+                        let Some(id) = plan.allocate_macro_assignment_id() else {
+                            return Err(tr(
+                                "Macro assignment identifier space exhausted",
+                                "Espace d'identifiants d'assignation épuisé",
+                            ).to_string());
+                        };
                         plan.macro_assignments.push(MacroAssignment {
                             id,
                             macro_id,
@@ -5700,7 +5878,73 @@ impl Loader {
     /// plan on error; callers handle rollback). In lenient mode (restored patch), connections
     /// that no longer match the loaded plugins' ports are dropped with a warning instead of
     /// failing the whole restore.
+    /// Rebuilds the graph from the current plan. Shared control blocks (module controls, mixer
+    /// lanes, connection gains/filters) are mutated while preparing the new graph; if anything
+    /// fails before publication they are restored to their previous values so the still-active
+    /// graph and the UI never observe a half-applied plan.
     fn rebuild(&mut self, lenient: bool, reuse_existing: bool) -> Result<(), String> {
+        let module_snapshot: Vec<(NodeId, Arc<ModuleControl>, ModuleState)> = self
+            .module_controls
+            .iter()
+            .map(|(id, control)| (*id, Arc::clone(control), control.state()))
+            .collect();
+        let mixer_snapshot: Vec<(NodeId, Arc<MixerControl>, Vec<MixerLaneSettings>)> = self
+            .mixer_controls
+            .iter()
+            .map(|(id, control)| {
+                let settings = (0..control.lane_count())
+                    .map(|lane| control.lane(lane))
+                    .collect();
+                (*id, Arc::clone(control), settings)
+            })
+            .collect();
+        let gain_snapshot: Vec<(Connection, Arc<ConnectionGainControl>, f32)> = self
+            .connection_gains
+            .iter()
+            .map(|(connection, control)| (*connection, Arc::clone(control), control.get()))
+            .collect();
+        let filter_snapshot: Vec<(Connection, Arc<ConnectionMidiFilter>, Option<u8>)> = self
+            .connection_midi_filters
+            .iter()
+            .map(|(connection, control)| (*connection, Arc::clone(control), control.get()))
+            .collect();
+        let result = self.rebuild_inner(lenient, reuse_existing);
+        if result.is_err() {
+            self.module_controls
+                .retain(|id, _| module_snapshot.iter().any(|(snapshot_id, _, _)| snapshot_id == id));
+            for (id, control, state) in module_snapshot {
+                control.set_state(&state);
+                self.module_controls.insert(id, control);
+            }
+            self.mixer_controls
+                .retain(|id, _| mixer_snapshot.iter().any(|(snapshot_id, _, _)| snapshot_id == id));
+            for (id, control, settings) in mixer_snapshot {
+                control.set_all(&settings);
+                self.mixer_controls.insert(id, control);
+            }
+            self.connection_gains.retain(|connection, _| {
+                gain_snapshot
+                    .iter()
+                    .any(|(snapshot_connection, _, _)| snapshot_connection == connection)
+            });
+            for (connection, control, gain) in gain_snapshot {
+                control.set(gain);
+                self.connection_gains.insert(connection, control);
+            }
+            self.connection_midi_filters.retain(|connection, _| {
+                filter_snapshot
+                    .iter()
+                    .any(|(snapshot_connection, _, _)| snapshot_connection == connection)
+            });
+            for (connection, control, channel) in filter_snapshot {
+                control.set(channel);
+                self.connection_midi_filters.insert(connection, control);
+            }
+        }
+        result
+    }
+
+    fn rebuild_inner(&mut self, lenient: bool, reuse_existing: bool) -> Result<(), String> {
         let config = self
             .config
             .ok_or_else(|| tr("Audio configuration unavailable", "Configuration audio indisponible").to_string())?;
@@ -5994,6 +6238,12 @@ impl Loader {
         }
 
         // Phase 2: bind the 32 generic host parameters sequentially across plugin nodes.
+        // Reused plugins share their mapping with the running audio graph/editor callbacks, so
+        // their new bindings are only stored once compilation succeeds (see below).
+        let mut reused_bindings: Vec<(
+            Arc<HostedParamMapping>,
+            [Option<HostedParamBinding>; EXPOSED_PARAMETER_COUNT],
+        )> = Vec::new();
         let mut next_slot = 0usize;
         for plugin in &mut pending {
             for param in &plugin.param_infos {
@@ -6050,7 +6300,6 @@ impl Loader {
                     param_mapping.store_bindings(&plugin.bindings);
                 }
                 PendingPluginSource::Reused { live } => {
-                    live.param_mapping.store_bindings(&plugin.bindings);
                     let mut mask = 0u32;
                     for entry in &plugin.exposed {
                         let Some(hosted_id) = entry.hosted_id else {
@@ -6061,13 +6310,14 @@ impl Loader {
                         {
                             continue;
                         }
-                        let last = live.param_mapping.host_last(entry.index);
+                        let last = live.param_mapping.host_last_for(hosted_id);
                         let current = host_snapshot.value(entry.index);
                         if !last.is_finite() || (last - current).abs() > f32::EPSILON {
                             mask |= 1u32 << entry.index;
                         }
                     }
                     plugin.resend_mask = mask;
+                    reused_bindings.push((Arc::clone(&live.param_mapping), plugin.bindings));
                 }
             }
         }
@@ -6716,6 +6966,12 @@ impl Loader {
             return Err(tr("Graph compilation failed: no Output node", "Compilation du graphe impossible : pas de nœud Sortie").to_string());
         }
         let total_latency_samples = compiled.latency_samples();
+
+        // Compilation succeeded: publish the new bindings on the mappings shared with reused
+        // plugins. Until here the old graph's callbacks kept using the previous bindings.
+        for (mapping, bindings) in &reused_bindings {
+            mapping.store_bindings(bindings);
+        }
 
         // Drop mixer controls of removed nodes.
         let mixer_ids: Vec<NodeId> = self
@@ -14237,13 +14493,22 @@ mod tests {
         assert!(plan.nodes.iter().any(|node| node.id == 5));
         assert!(!warnings.is_empty());
         let existing: Vec<NodeId> = plan.nodes.iter().map(|node| node.id).collect();
-        let new_id = plan.allocate_id();
+        let new_id = plan.allocate_id().expect("free node id");
         assert!(!existing.contains(&new_id));
     }
 
     #[test]
-    fn macro_pool_router_retired_values_are_cleared() {
+    fn macro_pool_router_retired_values_are_reclaimed_when_no_reader_is_active() {
         let router = MacroPoolRouter::new();
+        // No store() callback in flight: retired values are dropped immediately.
+        router.retire(vec![Arc::new(AtomicU32::new(0))]);
+        assert!(router
+            .retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+        // Simulate a store() callback that loaded the old pointer before rerouting.
+        router.active_readers.store(1, Ordering::SeqCst);
         router.retire(vec![Arc::new(AtomicU32::new(0))]);
         assert_eq!(
             router
@@ -14253,11 +14518,88 @@ mod tests {
                 .len(),
             1
         );
-        router.clear_retired();
+        // Once the reader left, the next retire pass reclaims the list.
+        router.active_readers.store(0, Ordering::SeqCst);
+        router.retire(Vec::new());
         assert!(router
             .retired
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty());
+    }
+
+    #[test]
+    fn graph_plan_id_allocators_skip_used_ids() {
+        let mut plan = GraphPlan::default_patch();
+        plan.next_id = 3;
+        assert_eq!(plan.allocate_id(), Some(3));
+        assert_eq!(plan.allocate_id(), Some(4));
+        // Point next_id at an existing node id: the allocator skips it instead of duplicating.
+        plan.next_id = INPUT_NODE_ID;
+        let allocated = plan.allocate_id().expect("free node id");
+        assert_ne!(allocated, INPUT_NODE_ID);
+        assert_ne!(allocated, OUTPUT_NODE_ID);
+        assert_eq!(plan.allocate_id(), Some(allocated + 1));
+        // Macro ids skip existing ones too.
+        plan.macros.push(MacroDefinition::new(9, "Macro 9", [0, 0, 0], 0.0));
+        plan.next_macro_id = 9;
+        let macro_id = plan.allocate_macro_id().expect("free macro id");
+        assert_ne!(macro_id, 9);
+        assert!(plan.macros.iter().all(|entry| entry.id != macro_id));
+    }
+
+    #[test]
+    fn held_note_tracking_handles_asymmetric_note_ids_and_overflow() {
+        let mut notes: Vec<HeldHostedNote> = Vec::with_capacity(HELD_NOTES_CAPACITY);
+        let mut overflow = false;
+        let note_on = |channel: u8, key: u8, note_id: Option<i32>| MidiEvent::NoteOn {
+            offset: 0,
+            channel,
+            key,
+            velocity: 1.0,
+            note_id,
+        };
+        let note_off = |channel: u8, key: u8, note_id: Option<i32>| MidiEvent::NoteOff {
+            offset: 0,
+            channel,
+            key,
+            velocity: 0.0,
+            note_id,
+        };
+        // NoteOn without id released by a NoteOff carrying an id.
+        update_held_notes(&mut notes, &mut overflow, &[note_on(0, 60, None)]);
+        assert_eq!(notes.len(), 1);
+        update_held_notes(&mut notes, &mut overflow, &[note_off(0, 60, Some(7))]);
+        assert!(notes.is_empty());
+        // NoteOn with id released by a NoteOff without id.
+        update_held_notes(&mut notes, &mut overflow, &[note_on(0, 60, Some(3))]);
+        update_held_notes(&mut notes, &mut overflow, &[note_off(0, 60, None)]);
+        assert!(notes.is_empty());
+        // Overlapping ids on the same key: an exact id only releases that note.
+        update_held_notes(
+            &mut notes,
+            &mut overflow,
+            &[note_on(0, 60, Some(1)), note_on(0, 60, Some(2))],
+        );
+        update_held_notes(&mut notes, &mut overflow, &[note_off(0, 60, Some(1))]);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].note_id, Some(2));
+
+        // Filling the table up to capacity is tracked; one more NoteOn flags an overflow so the
+        // panic flush sweeps every key instead of dropping it silently.
+        notes.clear();
+        overflow = false;
+        let mut events = Vec::new();
+        for channel in 0..16u8 {
+            for key in 0..128u8 {
+                events.push(note_on(channel, key, None));
+            }
+        }
+        update_held_notes(&mut notes, &mut overflow, &events);
+        assert_eq!(notes.len(), HELD_NOTES_CAPACITY);
+        assert!(!overflow);
+        update_held_notes(&mut notes, &mut overflow, &[note_on(0, 60, Some(99))]);
+        assert!(overflow);
+        assert_eq!(notes.len(), HELD_NOTES_CAPACITY);
     }
 }
