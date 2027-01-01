@@ -4316,6 +4316,23 @@ fn modulation_source_at_pointer(
         .map(|(_, source)| source)
 }
 
+/// Cheap fingerprint of the canvas fields that affect `build_layouts` (node positions, hidden
+/// output grids and collapsed module cards). Lets the canvas reuse the pre-input layouts when
+/// input only changed pan/zoom/selection instead of rebuilding them twice per frame.
+fn canvas_layout_signature(canvas: &CanvasState, graph: &GraphInfo) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for node in &graph.nodes {
+        node.id.hash(&mut hasher);
+        if let Some(position) = canvas.positions.get(&node.id) {
+            position.x.to_bits().hash(&mut hasher);
+            position.y.to_bits().hash(&mut hasher);
+        }
+        canvas.hidden_outputs.contains(&node.id).hash(&mut hasher);
+        canvas.module_collapsed.contains(&node.id).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn layout_rect(layouts: &[NodeLayout], node: NodeId) -> Option<Rect> {
     layouts
         .iter()
@@ -16241,6 +16258,7 @@ fn draw_canvas_inner(
 
     // Layouts in canvas space before input (hit tests use the pre-drag positions).
     sync_canvas_state(&mut state.canvas, graph);
+    let layout_signature = canvas_layout_signature(&state.canvas, graph);
     let layouts = build_layouts(&state.canvas, graph);
 
     // Input interactions (may change pan/zoom/positions/drag/selection). Floating windows (info,
@@ -16288,12 +16306,17 @@ fn draw_canvas_inner(
         state.module_value_edit = None;
     }
 
-    // Recompute view and layouts after input (zoom/pan/node drags may have changed).
+    // Recompute view and layouts after input only when input changed a layout-affecting field
+    // (node positions, collapsed cards or hidden outputs); pan/zoom/selection reuse them.
     let view = CanvasView {
         pan: state.canvas.pan,
         zoom: state.canvas.zoom,
     };
-    let layouts = build_layouts(&state.canvas, graph);
+    let layouts = if canvas_layout_signature(&state.canvas, graph) == layout_signature {
+        layouts
+    } else {
+        build_layouts(&state.canvas, graph)
+    };
     let ports: Vec<PortLayout> = layouts.iter().flat_map(|l| l.ports.iter().cloned()).collect();
     let modulation_cables =
         build_modulation_cables(&state.canvas, graph, canvas_rect, origin, view, &layouts);
