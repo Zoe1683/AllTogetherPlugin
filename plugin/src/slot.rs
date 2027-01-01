@@ -1953,9 +1953,9 @@ pub struct SlotShared {
     /// Total latency (samples) of the currently published graph, read by the audio thread to
     /// report plugin delay compensation to the DAW (lock-free atomic).
     latency_samples: AtomicU32,
-    /// Node id of a plugin that returned a processing error (0 = none), written lock-free by the
+    /// Node ids of plugins/modules that returned a processing error, written lock-free by the
     /// audio thread and polled by the loader thread to display an error in the UI.
-    faulted_node: AtomicU32,
+    faulted_nodes: ArrayQueue<NodeId>,
     /// UI request: release every MIDI note currently held by the hosted graph (Panic MIDI). Set
     /// lock-free by the main thread and consumed by the audio thread on its next processed block.
     midi_panic_requested: AtomicBool,
@@ -4152,12 +4152,19 @@ impl Loader {
             // destroyed here (same thread/toolkit context as the plugin instances) and their
             // Win32 messages (Qt, Win32, OLE) are pumped here.
             host_core::service_editor_host_thread();
-            let faulted_node = self.shared.faulted_node.swap(0, Ordering::AcqRel);
-            if faulted_node != 0 {
-                let name = self.plan.node_name(faulted_node);
+            let mut faulted_names: Vec<String> = Vec::new();
+            while let Some(node_id) = self.shared.faulted_nodes.pop() {
+                let name = self.plan.node_name(node_id);
+                if !faulted_names.contains(&name) {
+                    faulted_names.push(name);
+                }
+            }
+            if !faulted_names.is_empty() {
+                let names = faulted_names.join(", ");
                 self.shared.update_status(|status| {
                     status.error = Some(tr_fmt!(
-                        "Plugin \"{name}\" returned an error; node isolated (pass-through).", "Le plugin « {name} » a renvoyé une erreur ; nœud isolé (pass-through)."
+                        "Plugin error; node(s) isolated (pass-through): {names}",
+                        "Erreur de plugin ; nœud(s) isolé(s) (pass-through) : {names}"
                     ));
                 });
             }
@@ -6382,6 +6389,8 @@ impl Loader {
                     parameter: id,
                     host_slot: next_slot,
                     initial_host_value: host_snapshot.value(next_slot),
+                    host_owned: host_binding_current(next_slot, plan_node.id, id)
+                        && host_snapshot.is_touched(next_slot),
                 });
                 exposed.push(ExposedParamInfo {
                     index: next_slot,
@@ -7238,7 +7247,7 @@ impl PluginSlot {
             processing: AtomicBool::new(false),
             pause_guard: Mutex::new(()),
             latency_samples: AtomicU32::new(0),
-            faulted_node: AtomicU32::new(0),
+            faulted_nodes: ArrayQueue::new(16),
             midi_panic_requested: AtomicBool::new(false),
             midi_cc: Arc::new(MidiCcState::new()),
             aftertouch: Arc::new(AftertouchState::new()),
@@ -7675,8 +7684,12 @@ impl PluginSlot {
             macro_pool_values,
             transport,
         );
-        if let Some(node_id) = compiled.take_faulted_node() {
-            shared.faulted_node.store(node_id, Ordering::Release);
+        while let Some(node_id) = compiled.take_faulted_node() {
+            if shared.faulted_nodes.push(node_id).is_err() {
+                // Queue full: drop the oldest notice so the latest fault still reaches the UI.
+                let _ = shared.faulted_nodes.pop();
+                let _ = shared.faulted_nodes.push(node_id);
+            }
         }
 
         if processed {

@@ -223,6 +223,10 @@ pub struct ModuleHostBinding {
     /// Generic host parameter value when the graph was built; a changed host value overrides the
     /// module's own base parameter value.
     pub initial_host_value: f32,
+    /// True when the host parameter was already owned by this binding at build time (touched in
+    /// the saved patch / host snapshot). Once owned, the host value always wins, even when it
+    /// returns to `initial_host_value`.
+    pub host_owned: bool,
 }
 
 /// Per-lane settings of a mixer node.
@@ -1334,6 +1338,7 @@ impl Graph {
                                     parameter: binding.parameter,
                                     host_slot: binding.host_slot,
                                     initial_host_value: binding.initial_host_value,
+                                    host_active: binding.host_owned,
                                 })
                                 .collect()
                         })
@@ -1498,6 +1503,7 @@ impl Graph {
         }
 
         let node_ids: Vec<NodeId> = nodes.iter().map(|node| node.id).collect();
+        let node_count = nodes.len();
         let macros = macro_plan.compile(&node_ids);
         Ok(CompiledGraph {
             nodes,
@@ -1508,7 +1514,7 @@ impl Graph {
             max_block_size,
             sample_rate,
             latency_samples: total_latency_samples,
-            faulted_notice: None,
+            faulted_notice: Vec::with_capacity(node_count),
             macros,
             stopped: false,
         })
@@ -1651,6 +1657,11 @@ struct CompiledModuleHostBinding {
     parameter: ParamId,
     host_slot: usize,
     initial_host_value: f32,
+    /// Latched once a finite host value is observed away from `initial_host_value` (or when the
+    /// binding was already host-owned at build time). While active, the host value always
+    /// overrides the module's base parameter, including when automation returns to the initial
+    /// value.
+    host_active: bool,
 }
 
 enum CompiledKind {
@@ -1711,9 +1722,9 @@ pub struct CompiledGraph {
     /// Total latency (samples) from the `Input` node to the `Output` node after branch
     /// alignment. Must be reported to the DAW for plugin delay compensation.
     latency_samples: u32,
-    /// First plugin node that returned an error since the host last checked (lock-free audio
-    /// thread notification consumed by the slot).
-    faulted_notice: Option<NodeId>,
+    /// Plugin/module nodes that returned an error since the host last checked, in a
+    /// preallocated queue (audio-thread notification consumed by the slot without allocation).
+    faulted_notice: Vec<NodeId>,
     /// Compiled macro assignments and shared macro-value atomics for this graph.
     macros: CompiledMacros,
     /// True once `stop()` has stopped every plugin processor (idempotent stop, Drop safety).
@@ -1735,7 +1746,7 @@ impl CompiledGraph {
     /// Returns and clears the id of a plugin node that newly failed during processing (audio
     /// thread only; used to inform the UI without locking or logging on the audio thread).
     pub fn take_faulted_node(&mut self) -> Option<NodeId> {
-        self.faulted_notice.take()
+        self.faulted_notice.pop()
     }
 
     /// Whether the graph contains the `Output` node and can produce audio.
@@ -2250,8 +2261,8 @@ impl CompiledGraph {
                         // Isolate the faulty plugin: mark it faulted and pass audio/MIDI through
                         // so the rest of the graph keeps running instead of failing the block.
                         *faulted = true;
-                        if faulted_notice.is_none() {
-                            *faulted_notice = Some(*id);
+                        if faulted_notice.len() < faulted_notice.capacity() {
+                            faulted_notice.push(*id);
                         }
                         pass_through_failed_plugin(
                             &input_buffers[in_start..in_start + in_count],
@@ -2347,14 +2358,16 @@ impl CompiledGraph {
 
                     let mut parameters = [0.0f32; MODULE_MAX_PARAMETERS];
                     let count = control.write_parameters(&mut parameters);
-                    for binding in host_bindings.iter() {
+                    for binding in host_bindings.iter_mut() {
                         let host_value = control_values
                             .get(binding.host_slot)
                             .copied()
                             .unwrap_or(f32::NAN);
                         if host_value.is_finite()
-                            && (host_value - binding.initial_host_value).abs() > 1e-6
+                            && (binding.host_active
+                                || (host_value - binding.initial_host_value).abs() > 1e-6)
                         {
+                            binding.host_active = true;
                             let index = binding.parameter.saturating_sub(1) as usize;
                             if index < count {
                                 parameters[index] = sanitize(host_value).clamp(0.0, 1.0);
@@ -2381,8 +2394,8 @@ impl CompiledGraph {
                     };
                     if !module.process(&mut context) {
                         *faulted = true;
-                        if faulted_notice.is_none() {
-                            *faulted_notice = Some(*id);
+                        if faulted_notice.len() < faulted_notice.capacity() {
+                            faulted_notice.push(*id);
                         }
                         pass_through_failed_plugin(
                             &input_buffers[in_start..in_start + in_count],
@@ -2875,6 +2888,176 @@ mod tests {
         }
         // Called once, then isolated and skipped on later blocks.
         assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+
+    #[test]
+    fn module_host_binding_stays_owned_when_value_returns_to_initial() {
+        use crate::modules::{
+            create_builtin_module, BuiltinModule, ModuleControl, ModuleKind, ModuleState,
+        };
+        let mut graph = Graph::new();
+        graph.add_node(GraphNode::input(1, "Entrée")).unwrap();
+        graph.add_node(GraphNode::output(2, "Sortie")).unwrap();
+        graph
+            .add_node(GraphNode::module(3, "Utilitaire", ModuleKind::Utility))
+            .unwrap();
+        graph
+            .connect(
+                PortRef { node: 1, port: 0 },
+                PortRef { node: 3, port: 0 },
+                PortType::Audio,
+            )
+            .unwrap();
+        graph
+            .connect(
+                PortRef { node: 3, port: 0 },
+                PortRef { node: 2, port: 0 },
+                PortType::Audio,
+            )
+            .unwrap();
+        let state = ModuleState::default_for(ModuleKind::Utility);
+        let control = Arc::new(ModuleControl::new(&state));
+        // Module base gain well above the initial (untouched) host value 0.0.
+        control.set_parameter(1, 0.8);
+        let mut modules: HashMap<NodeId, Box<dyn BuiltinModule>> = HashMap::new();
+        let mut module = create_builtin_module(ModuleKind::Utility, Arc::clone(&control));
+        module.configure(48_000.0, 64).expect("configure utility");
+        modules.insert(3, module);
+        let mut host_bindings: HashMap<NodeId, Vec<ModuleHostBinding>> = HashMap::new();
+        host_bindings.insert(
+            3,
+            vec![ModuleHostBinding {
+                parameter: 1,
+                host_slot: 0,
+                initial_host_value: 0.0,
+                host_owned: false,
+            }],
+        );
+        let mut processors = HashMap::new();
+        let macro_plan = MacroPlan::new(Vec::new(), Vec::new());
+        let mut compiled = graph
+            .compile_with_modules(
+                64,
+                48_000.0,
+                &mut processors,
+                &mut modules,
+                &host_bindings,
+                macro_plan,
+            )
+            .expect("compile module graph");
+
+        let run = |compiled: &mut CompiledGraph, host_value: f32| -> f32 {
+            let in_l = [0.25f32; 8];
+            let in_r = [0.25f32; 8];
+            let mut out_l = [0.0f32; 8];
+            let mut out_r = [0.0f32; 8];
+            let dry: [&[f32]; 2] = [&in_l, &in_r];
+            let mut output: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+            let mut midi_out = Vec::new();
+            assert!(compiled.process(&dry, &mut output, &[], &mut midi_out, 8, &[host_value]));
+            out_l[7].abs()
+        };
+
+        // Host untouched at its initial value: the module base parameter (0.8) applies.
+        let base_output = run(&mut compiled, 0.0);
+        assert!(
+            base_output > 0.1,
+            "module base gain should apply while host is untouched, got {base_output}"
+        );
+        // Host automation moves away from the initial value: host owns the parameter.
+        let moved_output = run(&mut compiled, 0.2);
+        assert!(
+            moved_output < base_output,
+            "host value 0.2 should override the base gain: base={base_output}, moved={moved_output}"
+        );
+        // Automation returns to initial_host_value (0.0): the binding stays host-owned and must
+        // not fall back to the module base parameter.
+        let returned_output = run(&mut compiled, 0.0);
+        assert!(
+            returned_output < moved_output,
+            "returning to the initial host value must keep the host override: moved={moved_output}, returned={returned_output}"
+        );
+        // An explicitly host-owned binding wins even at build time with the initial value.
+        let owned_control = Arc::new(ModuleControl::new(&state));
+        owned_control.set_parameter(1, 0.8);
+        let mut modules: HashMap<NodeId, Box<dyn BuiltinModule>> = HashMap::new();
+        let mut module = create_builtin_module(ModuleKind::Utility, Arc::clone(&owned_control));
+        module.configure(48_000.0, 64).expect("configure utility");
+        modules.insert(3, module);
+        let mut host_bindings: HashMap<NodeId, Vec<ModuleHostBinding>> = HashMap::new();
+        host_bindings.insert(
+            3,
+            vec![ModuleHostBinding {
+                parameter: 1,
+                host_slot: 0,
+                initial_host_value: 0.0,
+                host_owned: true,
+            }],
+        );
+        let mut compiled = graph
+            .compile_with_modules(
+                64,
+                48_000.0,
+                &mut HashMap::new(),
+                &mut modules,
+                &host_bindings,
+                MacroPlan::new(Vec::new(), Vec::new()),
+            )
+            .expect("compile owned module graph");
+        let owned_output = run(&mut compiled, 0.0);
+        assert!(
+            owned_output < 0.01,
+            "host-owned binding at initial value must override the module base gain, got {owned_output}"
+        );
+    }
+
+    #[test]
+    fn multiple_failing_nodes_are_all_reported() {
+        let calls = Arc::new(Mutex::new(0usize));
+        let mut graph = Graph::new();
+        graph.add_node(GraphNode::input(1, "Entrée")).unwrap();
+        graph.add_node(GraphNode::output(2, "Sortie")).unwrap();
+        graph.add_node(GraphNode::plugin(3, "Défaillant A", vec![2], vec![2])).unwrap();
+        graph.add_node(GraphNode::plugin(4, "Défaillant B", vec![2], vec![2])).unwrap();
+        for (from, to) in [(1, 3), (3, 4), (4, 2)] {
+            graph
+                .connect(
+                    PortRef { node: from, port: 0 },
+                    PortRef { node: to, port: 0 },
+                    PortType::Audio,
+                )
+                .unwrap();
+        }
+        let mut processors: HashMap<NodeId, Box<dyn GraphPluginNode>> = HashMap::new();
+        processors.insert(
+            3,
+            Box::new(FailingTestPlugin {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        processors.insert(
+            4,
+            Box::new(FailingTestPlugin {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        let mut compiled = graph.compile(8, &mut processors).expect("compile");
+        let in_l = [0.5f32; 8];
+        let in_r = [0.5f32; 8];
+        let mut out_l = [0.0f32; 8];
+        let mut out_r = [0.0f32; 8];
+        let dry: [&[f32]; 2] = [&in_l, &in_r];
+        let mut output: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+        let mut midi_out = Vec::new();
+        assert!(compiled.process(&dry, &mut output, &[], &mut midi_out, 8, &[]));
+        let mut faulted = Vec::new();
+        while let Some(node_id) = compiled.take_faulted_node() {
+            faulted.push(node_id);
+        }
+        faulted.sort_unstable();
+        assert_eq!(faulted, vec![3, 4]);
+        assert_eq!(*calls.lock().unwrap(), 2);
     }
 
     #[test]
